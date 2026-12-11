@@ -56,3 +56,7 @@ Contributions, bug reports, model compatibility improvements, and platform ports
 - OpenFX API headers in `third_party/openfx/include/` are licensed under the **[BSD-3-Clause License](third_party/openfx/LICENSE)** by the OpenFX project.
 - Uses **OpenCV** (Apache-2.0), and dynamically loads **ONNX Runtime** (MIT) and **Dawn WebGPU** (BSD-3-Clause) at runtime.
 - Individual `.onnx` model weights brought by the user remain subject to their respective authors' licenses.
+
+## Disclaimer
+
+> This project was created with AI assistance (Google Gemini) to solve my own video-editing workflow needs and is shared publicly in the hope that others find it useful and may want to improve it. All code and tools are provided "as is" under the MIT License, without warranty of any kind. Use at your own risk — please back up important projects before testing.
