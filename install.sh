@@ -58,14 +58,24 @@ else
     echo "Warning: libonnxruntime.so not auto-located. Pass --ort-dir=/path/to/lib to attach it."
 fi
 
-echo "Installing ${BUNDLE_NAME} -> ${DST_BUNDLE}"
+echo "Installing ${BUNDLE_NAME} -> ${DST_BUNDLE} (atomic unlink-and-replace)"
+STAGE_BUNDLE="${DST_DIR}/.${BUNDLE_NAME}.tmp.$$"
 if [[ -w "${DST_DIR}" ]]; then
+    rm -rf "${STAGE_BUNDLE}"
+    cp -a "${SRC_BUNDLE}" "${STAGE_BUNDLE}"
+    chmod -R a+rX "${STAGE_BUNDLE}"
     rm -rf "${DST_BUNDLE}"
-    cp -a "${SRC_BUNDLE}" "${DST_BUNDLE}"
+    mv -f "${STAGE_BUNDLE}" "${DST_BUNDLE}"
 else
     sudo mkdir -p "${DST_DIR}"
+    sudo rm -rf "${STAGE_BUNDLE}"
+    sudo cp -a "${SRC_BUNDLE}" "${STAGE_BUNDLE}"
+    sudo chmod -R a+rX "${STAGE_BUNDLE}"
     sudo rm -rf "${DST_BUNDLE}"
-    sudo cp -a "${SRC_BUNDLE}" "${DST_BUNDLE}"
+    sudo mv -f "${STAGE_BUNDLE}" "${DST_BUNDLE}"
 fi
 
+if pgrep -x ntcardvt >/dev/null 2>&1; then
+    echo "Note: Lightworks is currently running (old plugin stays safely mapped until restart)."
+fi
 echo "Installed successfully! Restart Lightworks and look under Key -> AI Mask & Depth."

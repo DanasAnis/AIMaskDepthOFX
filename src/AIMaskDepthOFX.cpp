@@ -798,7 +798,9 @@ OfxStatus actionRender(OfxImageEffectHandle instance,
     const int outputMode = std::clamp(getIntParam(pSet, kParamOutputMode, time, 2), 0, 4);
     const bool flipY = (getIntParam(pSet, kParamFlipInputY, time, 1) != 0);
 
-    if (outputMode == 4) {
+    // Pass-through mode OR tiny UI effect-browser preview thumbnails (e.g. Lightworks Add Effect panel <= 320x240)
+    // so opening the effect browser is instant without triggering cold GPU model loads.
+    if (outputMode == 4 || (w <= 320 && h <= 240)) {
         writeOutputFrame(static_cast<const uint8_t*>(srcDataRaw), srcRowBytes,
                          static_cast<uint8_t*>(dstDataRaw), dstRowBytes,
                          depth, w, h, flipY, cv::Mat(), 4);
