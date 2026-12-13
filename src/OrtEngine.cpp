@@ -1,4 +1,5 @@
 #include "OrtEngine.h"
+#include "SharedOrtBridge.h"
 
 #include <opencv2/imgproc.hpp>
 
@@ -12,9 +13,16 @@
 
 namespace fs = std::filesystem;
 
+SHARED_ORT_BRIDGE_DEFINE_EXPORT()
+
 namespace aimask {
 
 namespace {
+
+SharedOrtBridge* sharedOrtBridge() {
+    static SharedOrtBridge* b = getCanonicalSharedOrtBridge();
+    return b;
+}
 
 constexpr float kImageNetMean[3] = {0.485f, 0.456f, 0.406f};
 constexpr float kImageNetStd[3]  = {0.229f, 0.224f, 0.225f};
@@ -44,18 +52,10 @@ int roundToMultiple(float v, int m) {
 OrtEngine::OrtEngine() = default;
 
 OrtEngine::~OrtEngine() {
-    std::lock_guard<std::mutex> lk(mutex_);
+    SharedOrtLockGuard lk(sharedOrtBridge());
     releaseSessionLocked();
-    if (cpuMemInfo_ && api_.tbl) {
-        api_.ReleaseMemoryInfo(cpuMemInfo_);
-        cpuMemInfo_ = nullptr;
-    }
-    if (env_ && api_.tbl) {
-        api_.ReleaseEnv(env_);
-        env_ = nullptr;
-    }
-    // Intentionally do not dlclose libonnxruntime/libwebgpu_dawn during host unload to avoid
-    // WebGPU/Dawn static thread-teardown crashes inside video NLE host processes.
+    // Intentionally do NOT release shared OrtEnv / cpuMemInfo or dlclose libonnxruntime/libwebgpu_dawn:
+    // peer OFX plugins (e.g. Kinema) share the same process-wide OrtEnv & Dawn WebGPU device.
 }
 
 std::string OrtEngine::expandHome(const std::string& path) {
@@ -168,6 +168,20 @@ std::string OrtEngine::resolveModelPath(ModelMode mode, const std::string& model
 bool OrtEngine::ensureRuntimeLocked(std::string& outErr) {
     if (ortHandle_ && api_.tbl && env_) return true;
 
+    // Adopt already-initialized process-wide ONNX Runtime & OrtEnv from peer OFX plugins (e.g. Kinema)
+    SharedOrtBridge* bridge = sharedOrtBridge();
+    if (bridge && bridge->apiTable && bridge->env && bridge->cpuMemInfo && bridge->defaultAlloc) {
+        dawnHandle_   = bridge->dawnHandle;
+        ortHandle_    = bridge->ortHandle;
+        api_.tbl      = bridge->apiTable;
+        env_          = static_cast<OrtEnv*>(bridge->env);
+        cpuMemInfo_   = static_cast<OrtMemoryInfo*>(bridge->cpuMemInfo);
+        defaultAlloc_ = static_cast<OrtAllocator*>(bridge->defaultAlloc);
+        hasWebGPU_    = (bridge->hasWebGPU != 0);
+        ortVersion_   = bridge->ortVersion;
+        return true;
+    }
+
     std::vector<std::string> searchDirs;
     const char* envLib = std::getenv("AIMASK_ORT_LIB");
     if (envLib && *envLib) {
@@ -248,7 +262,7 @@ bool OrtEngine::ensureRuntimeLocked(std::string& outErr) {
     }
     api_.tbl = reinterpret_cast<const void* const*>(rawApi);
 
-    if (!checkOrt(api_, api_.CreateEnv(ORT_LOGGING_LEVEL_ERROR, "AIMaskDepthOFX", &env_), outErr)) {
+    if (!checkOrt(api_, api_.CreateEnv(ORT_LOGGING_LEVEL_ERROR, "OFXSharedORT", &env_), outErr)) {
         return false;
     }
     if (!checkOrt(api_, api_.CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &cpuMemInfo_), outErr)) {
@@ -260,17 +274,32 @@ bool OrtEngine::ensureRuntimeLocked(std::string& outErr) {
 
     // Discover available execution providers
     hasWebGPU_ = false;
+    bool hasCuda = false;
     char** providers = nullptr;
     int numProviders = 0;
     std::string provErr;
     if (checkOrt(api_, api_.GetAvailableProviders(&providers, &numProviders), provErr) && providers) {
         for (int i = 0; i < numProviders; ++i) {
-            if (providers[i] && toLowerAscii(providers[i]).find("webgpu") != std::string::npos) {
-                hasWebGPU_ = true;
-            }
+            if (!providers[i]) continue;
+            std::string lo = toLowerAscii(providers[i]);
+            if (lo.find("webgpu") != std::string::npos) hasWebGPU_ = true;
+            if (lo.find("cuda") != std::string::npos) hasCuda = true;
         }
         std::string relErr;
         checkOrt(api_, api_.ReleaseAvailableProviders(providers, numProviders), relErr);
+    }
+
+    // Publish to process-wide bridge so peer plugins (e.g. Kinema) share one OrtEnv & WebGPU queue!
+    if (bridge) {
+        bridge->dawnHandle   = dawnHandle_;
+        bridge->ortHandle    = ortHandle_;
+        bridge->apiTable     = api_.tbl;
+        bridge->env          = env_;
+        bridge->cpuMemInfo   = cpuMemInfo_;
+        bridge->defaultAlloc = defaultAlloc_;
+        bridge->hasCuda      = hasCuda ? 1 : 0;
+        bridge->hasWebGPU    = hasWebGPU_ ? 1 : 0;
+        std::snprintf(bridge->ortVersion, sizeof(bridge->ortVersion), "%s", ortVersion_.c_str());
     }
 
     return true;
@@ -384,7 +413,7 @@ bool OrtEngine::createSessionLocked(const std::string& modelPath, ComputeDevice 
 }
 
 bool OrtEngine::ensureLoaded(const ModelConfig& cfg, std::string& outStatus) {
-    std::lock_guard<std::mutex> lk(mutex_);
+    SharedOrtLockGuard lk(sharedOrtBridge());
 
     std::string err;
     if (!ensureRuntimeLocked(err)) {
@@ -416,7 +445,7 @@ bool OrtEngine::ensureLoaded(const ModelConfig& cfg, std::string& outStatus) {
 }
 
 void OrtEngine::unloadSession() {
-    std::lock_guard<std::mutex> lk(mutex_);
+    SharedOrtLockGuard lk(sharedOrtBridge());
     releaseSessionLocked();
 }
 
@@ -471,7 +500,7 @@ RawInferenceResult OrtEngine::infer(const cv::Mat& rgb32f, const ModelConfig& cf
         return res;
     }
 
-    std::lock_guard<std::mutex> lk(mutex_);
+    SharedOrtLockGuard lk(sharedOrtBridge());
 
     std::string status;
     if (!ensureRuntimeLocked(status)) {
@@ -779,17 +808,17 @@ RawInferenceResult OrtEngine::infer(const cv::Mat& rgb32f, const ModelConfig& cf
 }
 
 std::string OrtEngine::activeModelPath() const {
-    std::lock_guard<std::mutex> lk(mutex_);
+    SharedOrtLockGuard lk(sharedOrtBridge());
     return loadedModelPath_;
 }
 
 std::string OrtEngine::activeProvider() const {
-    std::lock_guard<std::mutex> lk(mutex_);
+    SharedOrtLockGuard lk(sharedOrtBridge());
     return activeProvider_;
 }
 
 std::string OrtEngine::runtimeVersion() const {
-    std::lock_guard<std::mutex> lk(mutex_);
+    SharedOrtLockGuard lk(sharedOrtBridge());
     return ortVersion_;
 }
 

@@ -69,10 +69,11 @@ static OfxImageEffectSuiteV1* gEffectSuite = nullptr;
 static OfxPropertySuiteV1*    gPropSuite   = nullptr;
 static OfxParameterSuiteV1*   gParamSuite  = nullptr;
 
-// Shared process-wide ONNX engine (prevents duplicate VRAM/RAM loads across playback/export instances)
+// Shared process-wide ONNX engine (immortal singleton: prevents WebGPU/Dawn teardown
+// crashes when Lightworks exits or unloads shared libraries alongside Kinema!)
 static OrtEngine& sharedEngine() {
-    static OrtEngine engine;
-    return engine;
+    static OrtEngine* engine = new OrtEngine();
+    return *engine;
 }
 
 struct InstanceData {

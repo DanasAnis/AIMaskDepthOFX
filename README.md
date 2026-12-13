@@ -11,7 +11,7 @@
   - **Subject Cutout:** Automatic foreground/person isolation with crisp hair & silhouette edges (`BiRefNet`, `RMBG`, `IS-Net`, `U2-Net`).
   - **3D Depth Map:** Smooth near-to-far monocular depth estimation with optional sky-to-infinity blending (`Depth Anything 3`, `Depth Anything V2`).
 - **Bring-Your-Own Models UI:** Built-in **Browse Models Folder…** and **Browse .onnx File…** buttons (`kdialog` / `zenity`) let you point to any `.onnx` directory on disk — zero hardcoded paths, zero duplicated model files.
-- **Standalone Cross-Vendor GPU Runtime:** Dynamically loads `libonnxruntime.so` + `libwebgpu_dawn.so` beside `AIMaskDepth.ofx` (`$ORIGIN`) for GPU acceleration via **WebGPU (Vulkan)** on NVIDIA, AMD, and Intel, with automatic multi-core CPU fallback.
+- **Standalone Cross-Vendor GPU Runtime:** Dynamically loads `libonnxruntime.so` + `libwebgpu_dawn.so` beside `AIMaskDepth.ofx` (`$ORIGIN`) for GPU acceleration via **WebGPU (Vulkan)** on NVIDIA, AMD, and Intel, with automatic multi-core CPU fallback. Includes a process-wide shared ONNX Runtime / WebGPU bridge so `AIMaskDepth` coexists safely side-by-side with **Kinema Effects Suite** and GPU plugins like **LightFlow Stabilizer** in the same project while staying 100% standalone.
 - **Clean Video Matte Controls:** Guided-filter full-resolution edge snapping (`Guided Edge Snap`), `Low/High Cutoff`, `Matte Gamma`, `Edge Choke / Grow`, `Edge Feather`, `Invert Matte`, motion-adaptive `Temporal Smooth`, and a 600-frame RAM LRU cache so tweaking matte sliders is instantaneous.
 - **Flexible Compositing Outputs:**
   - `B&W Matte (For Masked Blend)` — drive any Lightworks effect mask input.
