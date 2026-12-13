@@ -51,6 +51,10 @@ Restart Lightworks and open **VFX → Key → AI Mask & Depth**.
 ## Contributing
 Contributions, bug reports, model compatibility improvements, and platform ports are very welcome! Feel free to open an issue or pull request.
 
+## Support This Project
+
+AI Mask & Depth OFX is completely free and open-source. Building, testing, and refining these plugins takes meaningful time and resources — if this tool helps your editing workflow and you would like to support ongoing development, any contribution via **[PayPal](https://paypal.me/DanasAnis)** is deeply appreciated. Thank you!
+
 ## License & Third-Party Notices
 - AI Mask & Depth OFX source code is licensed under the **[MIT License](LICENSE)**.
 - OpenFX API headers in `third_party/openfx/include/` are licensed under the **[BSD-3-Clause License](third_party/openfx/LICENSE)** by the OpenFX project.
