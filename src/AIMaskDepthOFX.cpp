@@ -248,178 +248,176 @@ inline uint8_t* ofxRowPtr(uint8_t* base, int rowIdx, int rowBytes) {
     return base + static_cast<ptrdiff_t>(rowIdx) * static_cast<ptrdiff_t>(rowBytes);
 }
 
-// Convert OpenFX RGBA image to top-down RGB CV_32FC3 [0..1] + Luma CV_32FC1 [0..1]
+// Convert OpenFX RGBA image to top-down RGB CV_32FC3 [0..1] + Luma CV_32FC1 [0..1] (multi-threaded)
 void extractRgbAndLuma(const uint8_t* srcData, int srcRowBytes, PixelDepth depth,
                        int w, int h, bool flipY, cv::Mat& outRgb32f, cv::Mat& outLuma32f) {
     outRgb32f.create(h, w, CV_32FC3);
     outLuma32f.create(h, w, CV_32FC1);
 
-    for (int y = 0; y < h; ++y) {
-        const int srcY = flipY ? (h - 1 - y) : y;
-        const uint8_t* sRow = ofxRowPtr(srcData, srcY, srcRowBytes);
-        cv::Vec3f* rgbRow = outRgb32f.ptr<cv::Vec3f>(y);
-        float* lumRow = outLuma32f.ptr<float>(y);
+    cv::parallel_for_(cv::Range(0, h), [&](const cv::Range& range) {
+        for (int y = range.start; y < range.end; ++y) {
+            const int srcY = flipY ? (h - 1 - y) : y;
+            const uint8_t* sRow = ofxRowPtr(srcData, srcY, srcRowBytes);
+            cv::Vec3f* rgbRow = outRgb32f.ptr<cv::Vec3f>(y);
+            float* lumRow = outLuma32f.ptr<float>(y);
 
-        if (depth == PixelDepth::Float32) {
-            const float* pf = reinterpret_cast<const float*>(sRow);
-            for (int x = 0; x < w; ++x) {
-                float r = std::max(0.0f, std::min(1.0f, pf[x * 4 + 0]));
-                float g = std::max(0.0f, std::min(1.0f, pf[x * 4 + 1]));
-                float b = std::max(0.0f, std::min(1.0f, pf[x * 4 + 2]));
-                rgbRow[x] = cv::Vec3f(r, g, b);
-                lumRow[x] = 0.2126f * r + 0.7152f * g + 0.0722f * b;
-            }
-        } else if (depth == PixelDepth::Short16) {
-            const uint16_t* ps = reinterpret_cast<const uint16_t*>(sRow);
-            constexpr float inv = 1.0f / 65535.0f;
-            for (int x = 0; x < w; ++x) {
-                float r = ps[x * 4 + 0] * inv;
-                float g = ps[x * 4 + 1] * inv;
-                float b = ps[x * 4 + 2] * inv;
-                rgbRow[x] = cv::Vec3f(r, g, b);
-                lumRow[x] = 0.2126f * r + 0.7152f * g + 0.0722f * b;
-            }
-        } else {
-            constexpr float inv = 1.0f / 255.0f;
-            for (int x = 0; x < w; ++x) {
-                float r = sRow[x * 4 + 0] * inv;
-                float g = sRow[x * 4 + 1] * inv;
-                float b = sRow[x * 4 + 2] * inv;
-                rgbRow[x] = cv::Vec3f(r, g, b);
-                lumRow[x] = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+            if (depth == PixelDepth::Float32) {
+                const float* pf = reinterpret_cast<const float*>(sRow);
+                for (int x = 0; x < w; ++x) {
+                    float r = std::max(0.0f, std::min(1.0f, pf[x * 4 + 0]));
+                    float g = std::max(0.0f, std::min(1.0f, pf[x * 4 + 1]));
+                    float b = std::max(0.0f, std::min(1.0f, pf[x * 4 + 2]));
+                    rgbRow[x] = cv::Vec3f(r, g, b);
+                    lumRow[x] = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+                }
+            } else if (depth == PixelDepth::Short16) {
+                const uint16_t* ps = reinterpret_cast<const uint16_t*>(sRow);
+                constexpr float inv = 1.0f / 65535.0f;
+                for (int x = 0; x < w; ++x) {
+                    float r = ps[x * 4 + 0] * inv;
+                    float g = ps[x * 4 + 1] * inv;
+                    float b = ps[x * 4 + 2] * inv;
+                    rgbRow[x] = cv::Vec3f(r, g, b);
+                    lumRow[x] = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+                }
+            } else {
+                constexpr float inv = 1.0f / 255.0f;
+                for (int x = 0; x < w; ++x) {
+                    float r = sRow[x * 4 + 0] * inv;
+                    float g = sRow[x * 4 + 1] * inv;
+                    float b = sRow[x * 4 + 2] * inv;
+                    rgbRow[x] = cv::Vec3f(r, g, b);
+                    lumRow[x] = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+                }
             }
         }
-    }
+    });
 }
 
 void writeOutputFrame(const uint8_t* srcData, int srcRowBytes,
                       uint8_t* dstData, int dstRowBytes, PixelDepth depth,
                       int w, int h, bool flipY, const cv::Mat& matte32f, int outputMode) {
-    // outputMode:
-    //   0 = RGBA Cutout (Premultiplied RGB + Matte in Alpha)
-    //   1 = RGBA Cutout (Straight RGB + Matte in Alpha)
-    //   2 = B&W Matte (For Masked Blend / External Masks)
-    //   3 = Red Overlay Preview (Check edges over original)
-    //   4 = Pass-Through (Original)
-    for (int ofxY = 0; ofxY < h; ++ofxY) {
-        const int matY = flipY ? (h - 1 - ofxY) : ofxY;
-        const uint8_t* sRow = ofxRowPtr(srcData, ofxY, srcRowBytes);
-        uint8_t* dRow = ofxRowPtr(dstData, ofxY, dstRowBytes);
-        const float* mRow = matte32f.empty() ? nullptr : matte32f.ptr<float>(matY);
+    cv::parallel_for_(cv::Range(0, h), [&](const cv::Range& range) {
+        for (int ofxY = range.start; ofxY < range.end; ++ofxY) {
+            const int matY = flipY ? (h - 1 - ofxY) : ofxY;
+            const uint8_t* sRow = ofxRowPtr(srcData, ofxY, srcRowBytes);
+            uint8_t* dRow = ofxRowPtr(dstData, ofxY, dstRowBytes);
+            const float* mRow = matte32f.empty() ? nullptr : matte32f.ptr<float>(matY);
 
-        if (outputMode == 4 || !mRow) {
-            const size_t copyBytes = static_cast<size_t>(w) * 4 *
-                ((depth == PixelDepth::Float32) ? 4 : (depth == PixelDepth::Short16 ? 2 : 1));
-            std::memcpy(dRow, sRow, copyBytes);
-            continue;
-        }
+            if (outputMode == 4 || !mRow) {
+                const size_t copyBytes = static_cast<size_t>(w) * 4 *
+                    ((depth == PixelDepth::Float32) ? 4 : (depth == PixelDepth::Short16 ? 2 : 1));
+                std::memcpy(dRow, sRow, copyBytes);
+                continue;
+            }
 
-        if (depth == PixelDepth::Float32) {
-            const float* sp = reinterpret_cast<const float*>(sRow);
-            float* dp = reinterpret_cast<float*>(dRow);
-            for (int x = 0; x < w; ++x) {
-                const float r = sp[x * 4 + 0];
-                const float g = sp[x * 4 + 1];
-                const float b = sp[x * 4 + 2];
-                const float a = sp[x * 4 + 3];
-                const float m = mRow[x];
-                if (outputMode == 0) {
-                    dp[x * 4 + 0] = r * m;
-                    dp[x * 4 + 1] = g * m;
-                    dp[x * 4 + 2] = b * m;
-                    dp[x * 4 + 3] = a * m;
-                } else if (outputMode == 1) {
-                    dp[x * 4 + 0] = r;
-                    dp[x * 4 + 1] = g;
-                    dp[x * 4 + 2] = b;
-                    dp[x * 4 + 3] = a * m;
-                } else if (outputMode == 2) {
-                    dp[x * 4 + 0] = m;
-                    dp[x * 4 + 1] = m;
-                    dp[x * 4 + 2] = m;
-                    dp[x * 4 + 3] = 1.0f;
-                } else {
-                    const float tint = m * 0.55f;
-                    dp[x * 4 + 0] = r * (1.0f - tint) + 1.0f * tint;
-                    dp[x * 4 + 1] = g * (1.0f - tint) + 0.12f * tint;
-                    dp[x * 4 + 2] = b * (1.0f - tint) + 0.12f * tint;
-                    dp[x * 4 + 3] = a;
+            if (depth == PixelDepth::Float32) {
+                const float* sp = reinterpret_cast<const float*>(sRow);
+                float* dp = reinterpret_cast<float*>(dRow);
+                for (int x = 0; x < w; ++x) {
+                    const float r = sp[x * 4 + 0];
+                    const float g = sp[x * 4 + 1];
+                    const float b = sp[x * 4 + 2];
+                    const float a = sp[x * 4 + 3];
+                    const float m = mRow[x];
+                    if (outputMode == 0) {
+                        dp[x * 4 + 0] = r * m;
+                        dp[x * 4 + 1] = g * m;
+                        dp[x * 4 + 2] = b * m;
+                        dp[x * 4 + 3] = a * m;
+                    } else if (outputMode == 1) {
+                        dp[x * 4 + 0] = r;
+                        dp[x * 4 + 1] = g;
+                        dp[x * 4 + 2] = b;
+                        dp[x * 4 + 3] = a * m;
+                    } else if (outputMode == 2) {
+                        dp[x * 4 + 0] = m;
+                        dp[x * 4 + 1] = m;
+                        dp[x * 4 + 2] = m;
+                        dp[x * 4 + 3] = 1.0f;
+                    } else {
+                        const float tint = m * 0.55f;
+                        dp[x * 4 + 0] = r * (1.0f - tint) + 1.0f * tint;
+                        dp[x * 4 + 1] = g * (1.0f - tint) + 0.12f * tint;
+                        dp[x * 4 + 2] = b * (1.0f - tint) + 0.12f * tint;
+                        dp[x * 4 + 3] = a;
+                    }
                 }
-            }
-        } else if (depth == PixelDepth::Short16) {
-            const uint16_t* sp = reinterpret_cast<const uint16_t*>(sRow);
-            uint16_t* dp = reinterpret_cast<uint16_t*>(dRow);
-            auto toU16 = [](float v) -> uint16_t {
-                return static_cast<uint16_t>(std::lround(std::max(0.0f, std::min(1.0f, v)) * 65535.0f));
-            };
-            constexpr float inv = 1.0f / 65535.0f;
-            for (int x = 0; x < w; ++x) {
-                const float r = sp[x * 4 + 0] * inv;
-                const float g = sp[x * 4 + 1] * inv;
-                const float b = sp[x * 4 + 2] * inv;
-                const float a = sp[x * 4 + 3] * inv;
-                const float m = mRow[x];
-                if (outputMode == 0) {
-                    dp[x * 4 + 0] = toU16(r * m);
-                    dp[x * 4 + 1] = toU16(g * m);
-                    dp[x * 4 + 2] = toU16(b * m);
-                    dp[x * 4 + 3] = toU16(a * m);
-                } else if (outputMode == 1) {
-                    dp[x * 4 + 0] = sp[x * 4 + 0];
-                    dp[x * 4 + 1] = sp[x * 4 + 1];
-                    dp[x * 4 + 2] = sp[x * 4 + 2];
-                    dp[x * 4 + 3] = toU16(a * m);
-                } else if (outputMode == 2) {
-                    uint16_t mv = toU16(m);
-                    dp[x * 4 + 0] = mv;
-                    dp[x * 4 + 1] = mv;
-                    dp[x * 4 + 2] = mv;
-                    dp[x * 4 + 3] = 65535;
-                } else {
-                    const float tint = m * 0.55f;
-                    dp[x * 4 + 0] = toU16(r * (1.0f - tint) + 1.0f * tint);
-                    dp[x * 4 + 1] = toU16(g * (1.0f - tint) + 0.12f * tint);
-                    dp[x * 4 + 2] = toU16(b * (1.0f - tint) + 0.12f * tint);
-                    dp[x * 4 + 3] = sp[x * 4 + 3];
+            } else if (depth == PixelDepth::Short16) {
+                const uint16_t* sp = reinterpret_cast<const uint16_t*>(sRow);
+                uint16_t* dp = reinterpret_cast<uint16_t*>(dRow);
+                auto toU16 = [](float v) -> uint16_t {
+                    return static_cast<uint16_t>(std::max(0.0f, std::min(1.0f, v)) * 65535.0f + 0.5f);
+                };
+                constexpr float inv = 1.0f / 65535.0f;
+                for (int x = 0; x < w; ++x) {
+                    const float r = sp[x * 4 + 0] * inv;
+                    const float g = sp[x * 4 + 1] * inv;
+                    const float b = sp[x * 4 + 2] * inv;
+                    const float a = sp[x * 4 + 3] * inv;
+                    const float m = mRow[x];
+                    if (outputMode == 0) {
+                        dp[x * 4 + 0] = toU16(r * m);
+                        dp[x * 4 + 1] = toU16(g * m);
+                        dp[x * 4 + 2] = toU16(b * m);
+                        dp[x * 4 + 3] = toU16(a * m);
+                    } else if (outputMode == 1) {
+                        dp[x * 4 + 0] = sp[x * 4 + 0];
+                        dp[x * 4 + 1] = sp[x * 4 + 1];
+                        dp[x * 4 + 2] = sp[x * 4 + 2];
+                        dp[x * 4 + 3] = toU16(a * m);
+                    } else if (outputMode == 2) {
+                        uint16_t mv = toU16(m);
+                        dp[x * 4 + 0] = mv;
+                        dp[x * 4 + 1] = mv;
+                        dp[x * 4 + 2] = mv;
+                        dp[x * 4 + 3] = 65535;
+                    } else {
+                        const float tint = m * 0.55f;
+                        dp[x * 4 + 0] = toU16(r * (1.0f - tint) + 1.0f * tint);
+                        dp[x * 4 + 1] = toU16(g * (1.0f - tint) + 0.12f * tint);
+                        dp[x * 4 + 2] = toU16(b * (1.0f - tint) + 0.12f * tint);
+                        dp[x * 4 + 3] = sp[x * 4 + 3];
+                    }
                 }
-            }
-        } else {
-            auto toU8 = [](float v) -> uint8_t {
-                return static_cast<uint8_t>(std::lround(std::max(0.0f, std::min(1.0f, v)) * 255.0f));
-            };
-            constexpr float inv = 1.0f / 255.0f;
-            for (int x = 0; x < w; ++x) {
-                const float r = sRow[x * 4 + 0] * inv;
-                const float g = sRow[x * 4 + 1] * inv;
-                const float b = sRow[x * 4 + 2] * inv;
-                const float a = sRow[x * 4 + 3] * inv;
-                const float m = mRow[x];
-                if (outputMode == 0) {
-                    dRow[x * 4 + 0] = toU8(r * m);
-                    dRow[x * 4 + 1] = toU8(g * m);
-                    dRow[x * 4 + 2] = toU8(b * m);
-                    dRow[x * 4 + 3] = toU8(a * m);
-                } else if (outputMode == 1) {
-                    dRow[x * 4 + 0] = sRow[x * 4 + 0];
-                    dRow[x * 4 + 1] = sRow[x * 4 + 1];
-                    dRow[x * 4 + 2] = sRow[x * 4 + 2];
-                    dRow[x * 4 + 3] = toU8(a * m);
-                } else if (outputMode == 2) {
-                    uint8_t mv = toU8(m);
-                    dRow[x * 4 + 0] = mv;
-                    dRow[x * 4 + 1] = mv;
-                    dRow[x * 4 + 2] = mv;
-                    dRow[x * 4 + 3] = 255;
-                } else {
-                    const float tint = m * 0.55f;
-                    dRow[x * 4 + 0] = toU8(r * (1.0f - tint) + 1.0f * tint);
-                    dRow[x * 4 + 1] = toU8(g * (1.0f - tint) + 0.12f * tint);
-                    dRow[x * 4 + 2] = toU8(b * (1.0f - tint) + 0.12f * tint);
-                    dRow[x * 4 + 3] = sRow[x * 4 + 3];
+            } else {
+                auto toU8 = [](float v) -> uint8_t {
+                    return static_cast<uint8_t>(std::max(0.0f, std::min(1.0f, v)) * 255.0f + 0.5f);
+                };
+                constexpr float inv = 1.0f / 255.0f;
+                for (int x = 0; x < w; ++x) {
+                    const float r = sRow[x * 4 + 0] * inv;
+                    const float g = sRow[x * 4 + 1] * inv;
+                    const float b = sRow[x * 4 + 2] * inv;
+                    const float a = sRow[x * 4 + 3] * inv;
+                    const float m = mRow[x];
+                    if (outputMode == 0) {
+                        dRow[x * 4 + 0] = toU8(r * m);
+                        dRow[x * 4 + 1] = toU8(g * m);
+                        dRow[x * 4 + 2] = toU8(b * m);
+                        dRow[x * 4 + 3] = toU8(a * m);
+                    } else if (outputMode == 1) {
+                        dRow[x * 4 + 0] = sRow[x * 4 + 0];
+                        dRow[x * 4 + 1] = sRow[x * 4 + 1];
+                        dRow[x * 4 + 2] = sRow[x * 4 + 2];
+                        dRow[x * 4 + 3] = toU8(a * m);
+                    } else if (outputMode == 2) {
+                        uint8_t mv = toU8(m);
+                        dRow[x * 4 + 0] = mv;
+                        dRow[x * 4 + 1] = mv;
+                        dRow[x * 4 + 2] = mv;
+                        dRow[x * 4 + 3] = 255;
+                    } else {
+                        const float tint = m * 0.55f;
+                        dRow[x * 4 + 0] = toU8(r * (1.0f - tint) + 1.0f * tint);
+                        dRow[x * 4 + 1] = toU8(g * (1.0f - tint) + 0.12f * tint);
+                        dRow[x * 4 + 2] = toU8(b * (1.0f - tint) + 0.12f * tint);
+                        dRow[x * 4 + 3] = sRow[x * 4 + 3];
+                    }
                 }
             }
         }
-    }
+    });
 }
 
 // --- OpenFX Actions ---
@@ -476,9 +474,17 @@ OfxStatus actionDescribeInContext(OfxImageEffectHandle effect, OfxPropertySetHan
     OfxParamSetHandle pSet = nullptr;
     gEffectSuite->getParamSet(effect, &pSet);
 
+    auto defineGroup = [&](const char* name, const char* label, bool openByDef, const char* hint) {
+        OfxPropertySetHandle gp = nullptr;
+        gParamSuite->paramDefine(pSet, kOfxParamTypeGroup, name, &gp);
+        gPropSuite->propSetString(gp, kOfxPropLabel, 0, label);
+        if (hint) gPropSuite->propSetString(gp, kOfxParamPropHint, 0, hint);
+        gPropSuite->propSetInt(gp, kOfxParamPropGroupOpen, 0, openByDef ? 1 : 0);
+    };
+
     auto defineDouble = [&](const char* name, const char* label, const char* hint,
                             double defVal, double minVal, double maxVal,
-                            double dispMin, double dispMax, bool animates) {
+                            double dispMin, double dispMax, bool animates, const char* parent = nullptr) {
         OfxPropertySetHandle p = nullptr;
         gParamSuite->paramDefine(pSet, kOfxParamTypeDouble, name, &p);
         gPropSuite->propSetString(p, kOfxPropLabel, 0, label);
@@ -489,136 +495,151 @@ OfxStatus actionDescribeInContext(OfxImageEffectHandle effect, OfxPropertySetHan
         gPropSuite->propSetDouble(p, kOfxParamPropDisplayMin, 0, dispMin);
         gPropSuite->propSetDouble(p, kOfxParamPropDisplayMax, 0, dispMax);
         gPropSuite->propSetInt(p, kOfxParamPropAnimates, 0, animates ? 1 : 0);
+        if (parent) gPropSuite->propSetString(p, kOfxParamPropParent, 0, parent);
     };
 
-    auto defineBool = [&](const char* name, const char* label, const char* hint, int defVal) {
+    auto defineBool = [&](const char* name, const char* label, const char* hint, int defVal, const char* parent = nullptr) {
         OfxPropertySetHandle p = nullptr;
         gParamSuite->paramDefine(pSet, kOfxParamTypeBoolean, name, &p);
         gPropSuite->propSetString(p, kOfxPropLabel, 0, label);
         gPropSuite->propSetString(p, kOfxParamPropHint, 0, hint);
         gPropSuite->propSetInt(p, kOfxParamPropDefault, 0, defVal);
         gPropSuite->propSetInt(p, kOfxParamPropAnimates, 0, 0);
+        if (parent) gPropSuite->propSetString(p, kOfxParamPropParent, 0, parent);
     };
 
     OfxPropertySetHandle p = nullptr;
+    constexpr const char* kGrpMatte = "grpMatte";
+    constexpr const char* kGrpAI    = "grpAICache";
 
     // --- 1. Mode & Output ---
     gParamSuite->paramDefine(pSet, kOfxParamTypeChoice, kParamMode, &p);
-    gPropSuite->propSetString(p, kOfxPropLabel, 0, "AI Model Mode");
+    gPropSuite->propSetString(p, kOfxPropLabel, 0, "Mode");
     gPropSuite->propSetString(p, kOfxParamPropHint, 0,
         "Subject Cutout auto-detects BiRefNet/RMBG/U2Net; 3D Depth Map auto-detects Depth Anything");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 0, "Subject Cutout (BiRefNet / RMBG)");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 1, "3D Depth Map (Depth Anything)");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 0, "Subject (BiRefNet)");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 1, "3D Depth (DA3)");
     gPropSuite->propSetInt(p, kOfxParamPropDefault, 0, 0);
     gPropSuite->propSetInt(p, kOfxParamPropAnimates, 0, 0);
 
     gParamSuite->paramDefine(pSet, kOfxParamTypeChoice, kParamOutputMode, &p);
-    gPropSuite->propSetString(p, kOfxPropLabel, 0, "Output Mode");
+    gPropSuite->propSetString(p, kOfxPropLabel, 0, "Output");
     gPropSuite->propSetString(p, kOfxParamPropHint, 0,
         "Use RGBA Cutout for direct compositing, or B&W Matte to feed Lightworks Masked Blend");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 0, "RGBA Cutout (Premultiplied)");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 1, "RGBA Cutout (Straight Alpha)");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 2, "B&W Matte (For Masked Blend)");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 3, "Overlay Preview (Red Tint)");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 4, "Original (Pass-Through)");
-    gPropSuite->propSetInt(p, kOfxParamPropDefault, 0, 2); // Default B&W Matte so effect is immediately visible!
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 0, "RGBA Premultiplied");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 1, "RGBA Straight");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 2, "B&W Matte");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 3, "Red Overlay");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 4, "Pass-Through");
+    gPropSuite->propSetInt(p, kOfxParamPropDefault, 0, 2);
     gPropSuite->propSetInt(p, kOfxParamPropAnimates, 0, 0);
 
-    // --- 2. Model Location & Compute ---
+    // --- 2. Matte & Depth Refinement ---
+    defineGroup(kGrpMatte, "Matte", true, "Cutoff, gamma, edge snapping, choke, feather & temporal smoothing");
+    defineDouble(kParamNearCut, "Near Cut",
+                 "Matte/depth values below this become pure black (0.0)",
+                 0.0, 0.0, 0.98, 0.0, 1.0, true, kGrpMatte);
+    defineDouble(kParamFarCut, "Far Cut",
+                 "Matte/depth values above this become pure white (1.0)",
+                 1.0, 0.02, 1.0, 0.0, 1.0, true, kGrpMatte);
+    defineDouble(kParamMatteGamma, "Gamma",
+                 "Adjust midtone falloff of the depth or subject matte",
+                 1.0, 0.2, 4.0, 0.25, 3.0, true, kGrpMatte);
+    defineDouble(kParamEdgeSnap, "Edge Snap",
+                 "Fast guided filter snapping AI matte edges cleanly to full-res video",
+                 0.60, 0.0, 1.0, 0.0, 1.0, false, kGrpMatte);
+    defineDouble(kParamEdgeChoke, "Choke",
+                 "Negative shrinks matte inward; positive expands matte outward (px)",
+                 0.0, -20.0, 20.0, -10.0, 10.0, true, kGrpMatte);
+    defineDouble(kParamEdgeFeather, "Feather",
+                 "Soft Gaussian feather applied to matte edges (px)",
+                 0.0, 0.0, 40.0, 0.0, 20.0, true, kGrpMatte);
+    defineDouble(kParamTemporalSmooth, "Temporal",
+                 "Motion-adaptive smoothing across adjacent cached frames to reduce AI shimmer",
+                 0.35, 0.0, 1.0, 0.0, 1.0, false, kGrpMatte);
+    defineBool(kParamSkyToFar, "Sky Far",
+               "In Depth Anything 3 mode, blend detected sky cleanly to white (1.0)", 1, kGrpMatte);
+    defineBool(kParamInvertMatte, "Invert",
+               "Flip matte black/white", 0, kGrpMatte);
+
+    // --- 3. Model Location & Compute ---
+    defineGroup(kGrpAI, "AI & Cache", false, "Models folder, GPU backend, depth quality & cache");
     const std::string defDir = OrtEngine::defaultModelsDir();
     gParamSuite->paramDefine(pSet, kOfxParamTypeString, kParamModelsDir, &p);
-    gPropSuite->propSetString(p, kOfxPropLabel, 0, "Models Folder");
+    gPropSuite->propSetString(p, kOfxPropLabel, 0, "Models");
     gPropSuite->propSetString(p, kOfxParamPropHint, 0,
         "Directory containing .onnx models (auto-scans up to 2 subfolder levels)");
     gPropSuite->propSetString(p, kOfxParamPropDefault, 0, defDir.c_str());
     gPropSuite->propSetString(p, kOfxParamPropStringMode, 0, kOfxParamStringIsDirectoryPath);
     gPropSuite->propSetInt(p, kOfxParamPropAnimates, 0, 0);
+    gPropSuite->propSetString(p, kOfxParamPropParent, 0, kGrpAI);
 
     gParamSuite->paramDefine(pSet, kOfxParamTypePushButton, kParamBrowseDirBtn, &p);
-    gPropSuite->propSetString(p, kOfxPropLabel, 0, "Browse Models Folder...");
+    gPropSuite->propSetString(p, kOfxPropLabel, 0, "Browse Models...");
     gPropSuite->propSetString(p, kOfxParamPropHint, 0,
         "Open folder picker to choose where your .onnx AI models are stored");
+    gPropSuite->propSetString(p, kOfxParamPropParent, 0, kGrpAI);
 
     gParamSuite->paramDefine(pSet, kOfxParamTypeString, kParamCustomModel, &p);
-    gPropSuite->propSetString(p, kOfxPropLabel, 0, "Custom .onnx File (Optional)");
+    gPropSuite->propSetString(p, kOfxPropLabel, 0, "Custom Model");
     gPropSuite->propSetString(p, kOfxParamPropHint, 0,
         "Override auto-detection by pointing directly to a specific .onnx file");
     gPropSuite->propSetString(p, kOfxParamPropDefault, 0, "");
     gPropSuite->propSetString(p, kOfxParamPropStringMode, 0, kOfxParamStringIsFilePath);
     gPropSuite->propSetInt(p, kOfxParamPropAnimates, 0, 0);
+    gPropSuite->propSetString(p, kOfxParamPropParent, 0, kGrpAI);
 
     gParamSuite->paramDefine(pSet, kOfxParamTypePushButton, kParamBrowseFileBtn, &p);
-    gPropSuite->propSetString(p, kOfxPropLabel, 0, "Browse .onnx File...");
+    gPropSuite->propSetString(p, kOfxPropLabel, 0, "Browse Model...");
     gPropSuite->propSetString(p, kOfxParamPropHint, 0,
         "Pick a specific .onnx model file directly");
+    gPropSuite->propSetString(p, kOfxParamPropParent, 0, kGrpAI);
 
     gParamSuite->paramDefine(pSet, kOfxParamTypePushButton, kParamClearCustomBtn, &p);
-    gPropSuite->propSetString(p, kOfxPropLabel, 0, "Use Auto-Detect From Folder");
+    gPropSuite->propSetString(p, kOfxPropLabel, 0, "Auto-Detect");
     gPropSuite->propSetString(p, kOfxParamPropHint, 0,
         "Clear the custom .onnx file override and auto-detect from Models Folder");
+    gPropSuite->propSetString(p, kOfxParamPropParent, 0, kGrpAI);
 
     gParamSuite->paramDefine(pSet, kOfxParamTypeChoice, kParamDevice, &p);
-    gPropSuite->propSetString(p, kOfxPropLabel, 0, "Compute Device");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 0, "Auto (WebGPU GPU -> CPU)");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 1, "CPU Only");
+    gPropSuite->propSetString(p, kOfxPropLabel, 0, "Acceleration");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 0, "Auto (WebGPU -> CPU)");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 1, "CPU");
     gPropSuite->propSetInt(p, kOfxParamPropDefault, 0, 0);
     gPropSuite->propSetInt(p, kOfxParamPropAnimates, 0, 0);
+    gPropSuite->propSetString(p, kOfxParamPropParent, 0, kGrpAI);
 
     gParamSuite->paramDefine(pSet, kOfxParamTypeChoice, kParamDepthQuality, &p);
-    gPropSuite->propSetString(p, kOfxPropLabel, 0, "Depth Resolution");
+    gPropSuite->propSetString(p, kOfxPropLabel, 0, "Depth Quality");
     gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 0, "Fast (364px)");
     gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 1, "Balanced (504px)");
     gPropSuite->propSetInt(p, kOfxParamPropDefault, 0, 1);
     gPropSuite->propSetInt(p, kOfxParamPropAnimates, 0, 0);
+    gPropSuite->propSetString(p, kOfxParamPropParent, 0, kGrpAI);
+
+    defineBool(kParamFlipInputY, "Flip Y",
+               "Enabled by default for bottom-up OpenFX hosts (Lightworks)", 1, kGrpAI);
 
     gParamSuite->paramDefine(pSet, kOfxParamTypePushButton, kParamReloadBtn, &p);
-    gPropSuite->propSetString(p, kOfxPropLabel, 0, "Load / Verify Model");
+    gPropSuite->propSetString(p, kOfxPropLabel, 0, "Verify Model");
     gPropSuite->propSetString(p, kOfxParamPropHint, 0,
         "Load the selected ONNX model now and display runtime/device status");
+    gPropSuite->propSetString(p, kOfxParamPropParent, 0, kGrpAI);
 
     gParamSuite->paramDefine(pSet, kOfxParamTypePushButton, kParamClearCacheBtn, &p);
-    gPropSuite->propSetString(p, kOfxPropLabel, 0, "Clear Frame Cache");
+    gPropSuite->propSetString(p, kOfxPropLabel, 0, "Clear Cache");
     gPropSuite->propSetString(p, kOfxParamPropHint, 0,
         "Clear cached per-frame raw AI mattes from RAM");
+    gPropSuite->propSetString(p, kOfxParamPropParent, 0, kGrpAI);
 
     gParamSuite->paramDefine(pSet, kOfxParamTypeString, kParamStatus, &p);
     gPropSuite->propSetString(p, kOfxPropLabel, 0, "Status");
     gPropSuite->propSetString(p, kOfxParamPropDefault, 0,
-        defDir.empty() ? "Click Browse Models Folder..." : "Ready (will load on first frame)");
+        defDir.empty() ? "Select Models folder in AI & Cache" : "Ready (loads on first frame)");
     gPropSuite->propSetString(p, kOfxParamPropStringMode, 0, kOfxParamStringIsSingleLine);
     gPropSuite->propSetInt(p, kOfxParamPropEnabled, 0, 0);
     gPropSuite->propSetInt(p, kOfxParamPropAnimates, 0, 0);
     gPropSuite->propSetInt(p, kOfxParamPropEvaluateOnChange, 0, 0);
-
-    // --- 3. Matte & Depth Refinement ---
-    defineDouble(kParamNearCut, "Low / Near Cutoff",
-                 "Matte/depth values below this become pure black (0.0)",
-                 0.0, 0.0, 0.98, 0.0, 1.0, true);
-    defineDouble(kParamFarCut, "High / Far Cutoff",
-                 "Matte/depth values above this become pure white (1.0)",
-                 1.0, 0.02, 1.0, 0.0, 1.0, true);
-    defineDouble(kParamMatteGamma, "Matte Gamma",
-                 "Adjust midtone falloff of the depth or subject matte",
-                 1.0, 0.2, 4.0, 0.25, 3.0, true);
-    defineDouble(kParamEdgeSnap, "Guided Edge Snap",
-                 "Snap AI matte edges cleanly to full-resolution video edges",
-                 0.60, 0.0, 1.0, 0.0, 1.0, false);
-    defineDouble(kParamEdgeChoke, "Edge Choke / Grow (px)",
-                 "Negative shrinks matte inward; positive expands matte outward",
-                 0.0, -20.0, 20.0, -10.0, 10.0, true);
-    defineDouble(kParamEdgeFeather, "Edge Feather (px)",
-                 "Soft Gaussian feather applied to matte edges",
-                 0.0, 0.0, 40.0, 0.0, 20.0, true);
-    defineDouble(kParamTemporalSmooth, "Temporal Smooth",
-                 "Motion-adaptive smoothing across adjacent cached frames to reduce AI shimmer",
-                 0.35, 0.0, 1.0, 0.0, 1.0, false);
-
-    defineBool(kParamSkyToFar, "Depth: Push Sky To Far",
-               "In Depth Anything 3 mode, blend detected sky cleanly to white (1.0)", 1);
-    defineBool(kParamInvertMatte, "Invert Matte",
-               "Flip matte (e.g. isolate background instead of subject, or near=white instead of far=white)", 0);
-    defineBool(kParamFlipInputY, "Vertical Flip Fix (Host Y)",
-               "Enabled by default for bottom-up OpenFX hosts so AI models see upright images", 1);
 
     // Hidden trigger param to force host re-render after Browse/Reload/Clear buttons
     gParamSuite->paramDefine(pSet, kOfxParamTypeInteger, kParamRefreshRev, &p);
