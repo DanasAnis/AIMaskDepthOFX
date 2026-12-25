@@ -4,7 +4,9 @@
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
@@ -47,13 +49,29 @@ int roundToMultiple(float v, int m) {
     return std::max(m, r);
 }
 
+struct ResolveCacheEntry {
+    std::string resolved;
+    std::chrono::steady_clock::time_point ts;
+};
+
+std::mutex& resolveCacheMutex() {
+    static std::mutex m;
+    return m;
+}
+
+std::unordered_map<std::string, ResolveCacheEntry>& resolveCacheMap() {
+    static std::unordered_map<std::string, ResolveCacheEntry> c;
+    return c;
+}
+
 } // namespace
 
 OrtEngine::OrtEngine() = default;
 
 OrtEngine::~OrtEngine() {
     SharedOrtLockGuard lk(sharedOrtBridge());
-    releaseSessionLocked();
+    for (auto& s : sessions_) releaseSessionObjLocked(s);
+    sessions_.clear();
     // Intentionally do NOT release shared OrtEnv / cpuMemInfo or dlclose libonnxruntime/libwebgpu_dawn:
     // peer OFX plugins (e.g. Kinema) share the same process-wide OrtEnv & Dawn WebGPU device.
 }
@@ -100,11 +118,36 @@ std::string OrtEngine::defaultModelsDir() {
     return {};
 }
 
+void OrtEngine::invalidateResolveCache() {
+    std::lock_guard<std::mutex> lk(resolveCacheMutex());
+    resolveCacheMap().clear();
+}
+
 std::string OrtEngine::resolveModelPath(ModelMode mode, const std::string& modelsDir, const std::string& customFile) {
+    const std::string cacheKey = std::to_string(static_cast<int>(mode)) + "|" + modelsDir + "|" + customFile;
+    const auto now = std::chrono::steady_clock::now();
+    {
+        std::lock_guard<std::mutex> lk(resolveCacheMutex());
+        auto& cmap = resolveCacheMap();
+        auto it = cmap.find(cacheKey);
+        if (it != cmap.end() &&
+            std::chrono::duration_cast<std::chrono::seconds>(now - it->second.ts).count() < 5) {
+            return it->second.resolved;
+        }
+    }
+
+    auto storeAndReturn = [&](const std::string& result) -> std::string {
+        std::lock_guard<std::mutex> lk(resolveCacheMutex());
+        auto& cmap = resolveCacheMap();
+        if (cmap.size() > 64) cmap.clear();
+        cmap[cacheKey] = ResolveCacheEntry{result, now};
+        return result;
+    };
+
     std::error_code ec;
     const std::string expFile = expandHome(customFile);
     if (!expFile.empty() && fs::is_regular_file(expFile, ec)) {
-        return expFile;
+        return storeAndReturn(expFile);
     }
 
     std::string dir = expandHome(modelsDir);
@@ -112,7 +155,7 @@ std::string OrtEngine::resolveModelPath(ModelMode mode, const std::string& model
         dir = defaultModelsDir();
     }
     if (dir.empty() || !fs::is_directory(dir, ec)) {
-        return {};
+        return storeAndReturn({});
     }
 
     // Collect .onnx files up to depth 2
@@ -132,10 +175,20 @@ std::string OrtEngine::resolveModelPath(ModelMode mode, const std::string& model
     };
     scanDir(fs::path(dir), 0, scanDir);
 
-    if (onnxFiles.empty()) return {};
+    if (onnxFiles.empty()) return storeAndReturn({});
 
     auto scorePath = [&](const fs::path& p) -> int {
         const std::string full = toLowerAscii(p.string());
+        if (mode == ModelMode::PeopleRvm) {
+            // Prefer ultra-fast recurrent Robust Video Matting (RVM MobileNetV3 FP32, ~15-22ms on CPU, ~6ms on CUDA)
+            if (full.find("rvm") != std::string::npos && full.find("fp32") != std::string::npos) return 120;
+            if (full.find("rvm") != std::string::npos) return 110;
+            // Graceful fallback to general Subject cutout if RVM isn't installed
+            if (full.find("birefnet") != std::string::npos && full.find("webgpu") != std::string::npos) return 75;
+            if (full.find("birefnet") != std::string::npos) return 70;
+            if (full.find("rmbg") != std::string::npos) return 60;
+            return 0;
+        }
         if (mode == ModelMode::Subject) {
             if (full.find("birefnet") != std::string::npos && full.find("webgpu") != std::string::npos) return 100;
             if (full.find("birefnet") != std::string::npos) return 90;
@@ -144,13 +197,16 @@ std::string OrtEngine::resolveModelPath(ModelMode mode, const std::string& model
             if (full.find("u2net") != std::string::npos) return 60;
             if (full.find("subject") != std::string::npos || full.find("matte") != std::string::npos) return 50;
             return 0;
-        } else {
-            if (full.find("da3") != std::string::npos && full.find("metric") != std::string::npos) return 100;
-            if (full.find("depth_anything") != std::string::npos || full.find("depth-anything") != std::string::npos) return 90;
-            if (full.find("da3") != std::string::npos) return 85;
-            if (full.find("depth") != std::string::npos) return 70;
-            return 0;
         }
+        // ModelMode::Depth: prefer fast Small depth models (~6-10x faster!), falling back cleanly to DA3 Large
+        if (full.find("da3") != std::string::npos && full.find("small") != std::string::npos) return 115;
+        if ((full.find("depth_anything_v2") != std::string::npos || full.find("depth-anything-v2") != std::string::npos) &&
+            (full.find("small") != std::string::npos || full.find("vits") != std::string::npos)) return 110;
+        if (full.find("da3") != std::string::npos && full.find("metric") != std::string::npos) return 100;
+        if (full.find("depth_anything") != std::string::npos || full.find("depth-anything") != std::string::npos) return 90;
+        if (full.find("da3") != std::string::npos) return 85;
+        if (full.find("depth") != std::string::npos) return 70;
+        return 0;
     };
 
     int bestScore = 0;
@@ -162,7 +218,7 @@ std::string OrtEngine::resolveModelPath(ModelMode mode, const std::string& model
             bestPath = p;
         }
     }
-    return bestScore > 0 ? bestPath.string() : std::string{};
+    return storeAndReturn(bestScore > 0 ? bestPath.string() : std::string{});
 }
 
 bool OrtEngine::ensureRuntimeLocked(std::string& outErr) {
@@ -177,19 +233,22 @@ bool OrtEngine::ensureRuntimeLocked(std::string& outErr) {
         env_          = static_cast<OrtEnv*>(bridge->env);
         cpuMemInfo_   = static_cast<OrtMemoryInfo*>(bridge->cpuMemInfo);
         defaultAlloc_ = static_cast<OrtAllocator*>(bridge->defaultAlloc);
+        hasCuda_      = (bridge->hasCuda != 0);
         hasWebGPU_    = (bridge->hasWebGPU != 0);
         ortVersion_   = bridge->ortVersion;
         return true;
     }
 
     std::vector<std::string> searchDirs;
-    const char* envLib = std::getenv("AIMASK_ORT_LIB");
-    if (envLib && *envLib) {
-        fs::path p(envLib);
-        if (fs::is_regular_file(p)) {
-            searchDirs.push_back(p.parent_path().string());
-        } else if (fs::is_directory(p)) {
-            searchDirs.push_back(p.string());
+    for (const char* var : {"AIMASK_ORT_LIB", "KINEMA_ORT_LIB"}) {
+        const char* envLib = std::getenv(var);
+        if (envLib && *envLib) {
+            fs::path p(envLib);
+            if (fs::is_regular_file(p)) {
+                searchDirs.push_back(p.parent_path().string());
+            } else if (fs::is_directory(p)) {
+                searchDirs.push_back(p.string());
+            }
         }
     }
 
@@ -274,7 +333,7 @@ bool OrtEngine::ensureRuntimeLocked(std::string& outErr) {
 
     // Discover available execution providers
     hasWebGPU_ = false;
-    bool hasCuda = false;
+    hasCuda_ = false;
     char** providers = nullptr;
     int numProviders = 0;
     std::string provErr;
@@ -283,7 +342,7 @@ bool OrtEngine::ensureRuntimeLocked(std::string& outErr) {
             if (!providers[i]) continue;
             std::string lo = toLowerAscii(providers[i]);
             if (lo.find("webgpu") != std::string::npos) hasWebGPU_ = true;
-            if (lo.find("cuda") != std::string::npos) hasCuda = true;
+            if (lo.find("cuda") != std::string::npos) hasCuda_ = true;
         }
         std::string relErr;
         checkOrt(api_, api_.ReleaseAvailableProviders(providers, numProviders), relErr);
@@ -297,7 +356,7 @@ bool OrtEngine::ensureRuntimeLocked(std::string& outErr) {
         bridge->env          = env_;
         bridge->cpuMemInfo   = cpuMemInfo_;
         bridge->defaultAlloc = defaultAlloc_;
-        bridge->hasCuda      = hasCuda ? 1 : 0;
+        bridge->hasCuda      = hasCuda_ ? 1 : 0;
         bridge->hasWebGPU    = hasWebGPU_ ? 1 : 0;
         std::snprintf(bridge->ortVersion, sizeof(bridge->ortVersion), "%s", ortVersion_.c_str());
     }
@@ -305,22 +364,31 @@ bool OrtEngine::ensureRuntimeLocked(std::string& outErr) {
     return true;
 }
 
-void OrtEngine::releaseSessionLocked() {
-    if (session_ && api_.tbl) {
-        api_.ReleaseSession(session_);
-        session_ = nullptr;
+void OrtEngine::releaseSessionObjLocked(LoadedSession& s) {
+    if (s.session && api_.tbl) {
+        api_.ReleaseSession(s.session);
+        s.session = nullptr;
     }
-    loadedModelPath_.clear();
-    inputName_.clear();
-    inputDims_.clear();
-    outputNames_.clear();
-    activeProvider_ = "Not loaded";
 }
 
-bool OrtEngine::createSessionLocked(const std::string& modelPath, ComputeDevice device, std::string& outErr) {
-    releaseSessionLocked();
+OrtEngine::LoadedSession* OrtEngine::getOrCreateSessionLocked(
+    const std::string& modelPath, ComputeDevice device, std::string& outErr) {
+    for (auto it = sessions_.begin(); it != sessions_.end(); ++it) {
+        if (it->modelPath == modelPath && it->requestedDevice == device && it->session) {
+            sessions_.splice(sessions_.begin(), sessions_, it);
+            lastModelPath_ = sessions_.front().modelPath;
+            lastProvider_ = sessions_.front().activeProvider;
+            return &sessions_.front();
+        }
+    }
 
-    auto tryCreate = [&](bool useWebGPU, std::string& err) -> bool {
+    // Keep up to 4 warm sessions simultaneously (Subject + Depth + RVM + Custom)
+    while (sessions_.size() >= 4) {
+        releaseSessionObjLocked(sessions_.back());
+        sessions_.pop_back();
+    }
+
+    auto tryCreate = [&](const char* epName, OrtSession** outSess, std::string& err) -> bool {
         OrtSessionOptions* opts = nullptr;
         if (!checkOrt(api_, api_.CreateSessionOptions(&opts), err)) return false;
 
@@ -330,61 +398,85 @@ bool OrtEngine::createSessionLocked(const std::string& modelPath, ComputeDevice 
         checkOrt(api_, api_.SetInterOpNumThreads(opts, 1), ign);
         checkOrt(api_, api_.SetSessionGraphOptimizationLevel(opts, ORT_ENABLE_ALL), ign);
 
-        if (useWebGPU) {
-            if (!checkOrt(api_, api_.SessionOptionsAppendExecutionProvider(opts, "WebGPU", nullptr, nullptr, 0), err)) {
+        if (epName && *epName) {
+            if (!checkOrt(api_, api_.SessionOptionsAppendExecutionProvider(opts, epName, nullptr, nullptr, 0), err)) {
                 api_.ReleaseSessionOptions(opts);
                 return false;
             }
         }
 
-        OrtSession* sess = nullptr;
-        bool ok = checkOrt(api_, api_.CreateSession(env_, modelPath.c_str(), opts, &sess), err);
+        bool ok = checkOrt(api_, api_.CreateSession(env_, modelPath.c_str(), opts, outSess), err);
         api_.ReleaseSessionOptions(opts);
-        if (!ok || !sess) return false;
-
-        session_ = sess;
-        return true;
+        return ok && (*outSess != nullptr);
     };
 
-    bool wantGpu = (device == ComputeDevice::AutoGPU) && hasWebGPU_;
-    std::string gpuErr;
-    if (wantGpu && tryCreate(true, gpuErr)) {
-        activeProvider_ = "WebGPU (GPU)";
+    // ORT WebGPU EP has a known dynamic-Resize/ConvGRU bug on RVM producing blank masks -> skip WebGPU for RVM!
+    const std::string lowPath = toLowerAscii(modelPath);
+    const bool isRvmModel = (lowPath.find("rvm") != std::string::npos);
+    const bool allowWebGpu = hasWebGPU_ && !isRvmModel;
+
+    std::vector<std::pair<const char*, std::string>> order;
+    if (device == ComputeDevice::AutoGPU) {
+        if (hasCuda_) order.push_back({"CUDA", "CUDA (NVIDIA GPU)"});
+        if (allowWebGpu) order.push_back({"WebGPU", "WebGPU (GPU)"});
+        order.push_back({"", isRvmModel ? "CPU (RVM Fast)" : "CPU"});
+    } else if (device == ComputeDevice::WebGpuOnly) {
+        if (allowWebGpu) order.push_back({"WebGPU", "WebGPU (GPU)"});
+        order.push_back({"", isRvmModel ? "CPU (RVM Fast)" : "CPU (Fallback)"});
     } else {
-        std::string cpuErr;
-        if (!tryCreate(false, cpuErr)) {
-            outErr = wantGpu ? ("WebGPU: " + gpuErr + " | CPU: " + cpuErr) : cpuErr;
-            return false;
+        order.push_back({"", "CPU"});
+    }
+
+    LoadedSession ls;
+    ls.modelPath = modelPath;
+    ls.requestedDevice = device;
+
+    std::string combinedErr;
+    for (const auto& [ep, label] : order) {
+        std::string e;
+        if (tryCreate(ep, &ls.session, e)) {
+            ls.activeProvider = label;
+            break;
         }
-        activeProvider_ = wantGpu ? "CPU (WebGPU fallback)" : "CPU";
+        if (!combinedErr.empty()) combinedErr += " | ";
+        combinedErr += label + ": " + e;
+    }
+
+    if (!ls.session) {
+        outErr = combinedErr.empty() ? "Failed to create ORT session" : combinedErr;
+        return nullptr;
     }
 
     // Query input tensor metadata
     size_t inCount = 0;
-    if (!checkOrt(api_, api_.SessionGetInputCount(session_, &inCount), outErr) || inCount == 0) {
-        releaseSessionLocked();
+    if (!checkOrt(api_, api_.SessionGetInputCount(ls.session, &inCount), outErr) || inCount == 0) {
+        releaseSessionObjLocked(ls);
         if (outErr.empty()) outErr = "Model has zero inputs";
-        return false;
+        return nullptr;
     }
 
-    char* rawInName = nullptr;
-    if (!checkOrt(api_, api_.SessionGetInputName(session_, 0, defaultAlloc_, &rawInName), outErr) || !rawInName) {
-        releaseSessionLocked();
-        return false;
-    }
-    inputName_ = rawInName;
     std::string freeErr;
-    checkOrt(api_, api_.AllocatorFree(defaultAlloc_, rawInName), freeErr);
+    ls.inputNames.reserve(inCount);
+    for (size_t i = 0; i < inCount; ++i) {
+        char* rawInName = nullptr;
+        if (!checkOrt(api_, api_.SessionGetInputName(ls.session, i, defaultAlloc_, &rawInName), outErr) || !rawInName) {
+            releaseSessionObjLocked(ls);
+            return nullptr;
+        }
+        ls.inputNames.emplace_back(rawInName);
+        checkOrt(api_, api_.AllocatorFree(defaultAlloc_, rawInName), freeErr);
+    }
+    ls.inputName = ls.inputNames[0];
 
     OrtTypeInfo* inTypeInfo = nullptr;
-    if (checkOrt(api_, api_.SessionGetInputTypeInfo(session_, 0, &inTypeInfo), outErr) && inTypeInfo) {
+    if (checkOrt(api_, api_.SessionGetInputTypeInfo(ls.session, 0, &inTypeInfo), outErr) && inTypeInfo) {
         const OrtTensorTypeAndShapeInfo* tInfo = nullptr;
         if (checkOrt(api_, api_.CastTypeInfoToTensorInfo(inTypeInfo, &tInfo), outErr) && tInfo) {
-            checkOrt(api_, api_.GetTensorElementType(tInfo, &inputElemType_), outErr);
+            checkOrt(api_, api_.GetTensorElementType(tInfo, &ls.inputElemType), outErr);
             size_t nDims = 0;
             if (checkOrt(api_, api_.GetDimensionsCount(tInfo, &nDims), outErr) && nDims > 0 && nDims <= 8) {
-                inputDims_.resize(nDims, -1);
-                checkOrt(api_, api_.GetDimensions(tInfo, inputDims_.data(), nDims), outErr);
+                ls.inputDims.resize(nDims, -1);
+                checkOrt(api_, api_.GetDimensions(tInfo, ls.inputDims.data(), nDims), outErr);
             }
         }
         api_.ReleaseTypeInfo(inTypeInfo);
@@ -392,24 +484,24 @@ bool OrtEngine::createSessionLocked(const std::string& modelPath, ComputeDevice 
 
     // Query output tensor names
     size_t outCount = 0;
-    if (!checkOrt(api_, api_.SessionGetOutputCount(session_, &outCount), outErr) || outCount == 0) {
-        releaseSessionLocked();
+    if (!checkOrt(api_, api_.SessionGetOutputCount(ls.session, &outCount), outErr) || outCount == 0) {
+        releaseSessionObjLocked(ls);
         if (outErr.empty()) outErr = "Model has zero outputs";
-        return false;
+        return nullptr;
     }
-    outputNames_.clear();
-    outputNames_.reserve(outCount);
+    ls.outputNames.reserve(outCount);
     for (size_t i = 0; i < outCount; ++i) {
         char* rawOut = nullptr;
-        if (checkOrt(api_, api_.SessionGetOutputName(session_, i, defaultAlloc_, &rawOut), outErr) && rawOut) {
-            outputNames_.emplace_back(rawOut);
+        if (checkOrt(api_, api_.SessionGetOutputName(ls.session, i, defaultAlloc_, &rawOut), outErr) && rawOut) {
+            ls.outputNames.emplace_back(rawOut);
             checkOrt(api_, api_.AllocatorFree(defaultAlloc_, rawOut), freeErr);
         }
     }
 
-    loadedModelPath_ = modelPath;
-    loadedDevice_ = device;
-    return true;
+    lastModelPath_ = ls.modelPath;
+    lastProvider_ = ls.activeProvider;
+    sessions_.push_front(std::move(ls));
+    return &sessions_.front();
 }
 
 bool OrtEngine::ensureLoaded(const ModelConfig& cfg, std::string& outStatus) {
@@ -423,30 +515,45 @@ bool OrtEngine::ensureLoaded(const ModelConfig& cfg, std::string& outStatus) {
 
     const std::string resolved = resolveModelPath(cfg.mode, cfg.modelsDir, cfg.customModelFile);
     if (resolved.empty()) {
-        releaseSessionLocked();
-        outStatus = (cfg.mode == ModelMode::Subject)
-            ? "No Subject .onnx model found (click Browse Models Folder or Browse .onnx File)"
-            : "No Depth .onnx model found (click Browse Models Folder or Browse .onnx File)";
+        if (cfg.mode == ModelMode::Depth) {
+            outStatus = "No Depth .onnx found (click Browse Models...)";
+        } else if (cfg.mode == ModelMode::PeopleRvm) {
+            outStatus = "No RVM/Subject .onnx found (click Browse Models...)";
+        } else {
+            outStatus = "No Subject .onnx found (click Browse Models...)";
+        }
         return false;
     }
 
-    if (session_ && loadedModelPath_ == resolved && loadedDevice_ == cfg.device) {
-        outStatus = "Ready [" + activeProvider_ + "] " + fs::path(loadedModelPath_).filename().string();
-        return true;
-    }
-
-    if (!createSessionLocked(resolved, cfg.device, err)) {
+    LoadedSession* s = getOrCreateSessionLocked(resolved, cfg.device, err);
+    if (!s) {
         outStatus = "Load failed: " + err;
         return false;
     }
 
-    outStatus = "Ready [" + activeProvider_ + "] " + fs::path(loadedModelPath_).filename().string();
+    outStatus = "Ready [" + s->activeProvider + "] " + fs::path(s->modelPath).filename().string();
     return true;
 }
 
 void OrtEngine::unloadSession() {
     SharedOrtLockGuard lk(sharedOrtBridge());
-    releaseSessionLocked();
+    for (auto& s : sessions_) releaseSessionObjLocked(s);
+    sessions_.clear();
+    rvmStates_.clear();
+    lastModelPath_.clear();
+    lastProvider_ = "Not loaded";
+    {
+        std::lock_guard<std::mutex> dlk(depthRangeMutex_);
+        depthRangeStates_.clear();
+    }
+    invalidateResolveCache();
+}
+
+void OrtEngine::resetTemporalStates() {
+    SharedOrtLockGuard lk(sharedOrtBridge());
+    rvmStates_.clear();
+    std::lock_guard<std::mutex> dlk(depthRangeMutex_);
+    depthRangeStates_.clear();
 }
 
 uint16_t OrtEngine::floatToHalf(float f) {
@@ -493,42 +600,234 @@ float OrtEngine::halfToFloat(uint16_t h) {
     return f;
 }
 
-RawInferenceResult OrtEngine::infer(const cv::Mat& rgb32f, const ModelConfig& cfg) {
-    RawInferenceResult res;
-    if (rgb32f.empty() || rgb32f.type() != CV_32FC3) {
-        res.error = "Invalid input image (expected CV_32FC3)";
-        return res;
+bool OrtEngine::runRvmSessionLocked(LoadedSession& s, const cv::Mat& rgb32f, const ModelConfig& cfg,
+                                    cv::Mat& outMatte32f, std::string& outErr) {
+    // Robust Video Matting (RVM MobileNetV3):
+    // Inputs: src [1,3,H,W] in [0..1], r1i..r4i recurrent memory, downsample_ratio [1] (always FP32)
+    // Outputs: fgr, pha [1,1,H,W], r1o..r4o
+    int longSide = 448;
+    if (cfg.depthLongSide <= 384) longSide = 384;
+    else if (cfg.depthLongSide >= 560) longSide = 512;
+
+    const float sw = static_cast<float>(rgb32f.cols);
+    const float sh = static_cast<float>(rgb32f.rows);
+    const float sc = std::min(1.0f, static_cast<float>(longSide) / std::max(sw, sh));
+    const int inW = std::max(64, roundToMultiple(sw * sc, 16));
+    const int inH = std::max(64, roundToMultiple(sh * sc, 16));
+
+    cv::Mat prepared;
+    if (rgb32f.cols == inW && rgb32f.rows == inH) prepared = rgb32f;
+    else cv::resize(rgb32f, prepared, cv::Size(inW, inH), 0.0, 0.0, cv::INTER_AREA);
+
+    // Tiny luma for scene-cut detection so recurrent state resets cleanly on hard edits!
+    cv::Mat tinyRgb, tinyLuma(36, 64, CV_32FC1);
+    cv::resize(prepared, tinyRgb, cv::Size(64, 36), 0.0, 0.0, cv::INTER_AREA);
+    for (int y = 0; y < 36; ++y) {
+        const cv::Vec3f* sr = tinyRgb.ptr<cv::Vec3f>(y);
+        float* dr = tinyLuma.ptr<float>(y);
+        for (int x = 0; x < 64; ++x) dr[x] = 0.2126f * sr[x][0] + 0.7152f * sr[x][1] + 0.0722f * sr[x][2];
     }
 
-    SharedOrtLockGuard lk(sharedOrtBridge());
-
-    std::string status;
-    if (!ensureRuntimeLocked(status)) {
-        res.error = status;
-        return res;
+    const bool isF16 = (s.inputElemType == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16);
+    const std::string stateKey = s.modelPath + "|" + std::to_string(inW) + "x" + std::to_string(inH);
+    RvmRecurrentState& st = rvmStates_[stateKey];
+    bool resetRec = !st.valid || st.w != inW || st.h != inH || st.prevTinyLuma.empty() ||
+                    (cfg.frameIndex <= st.lastFrameIdx) || (cfg.frameIndex - st.lastFrameIdx > 6);
+    if (!resetRec) {
+        double meanDiff = cv::mean(cv::abs(tinyLuma - st.prevTinyLuma))[0];
+        if (meanDiff > 0.14) resetRec = true;
     }
-    const std::string resolved = resolveModelPath(cfg.mode, cfg.modelsDir, cfg.customModelFile);
-    if (resolved.empty()) {
-        res.error = "Model file not found";
-        return res;
-    }
-    if (!session_ || loadedModelPath_ != resolved || loadedDevice_ != cfg.device) {
-        if (!createSessionLocked(resolved, cfg.device, status)) {
-            res.error = status;
-            return res;
+    if (resetRec) {
+        for (int k = 0; k < 4; ++k) {
+            st.dims[k] = {1, 1, 1, 1};
+            st.rF32[k].assign(1, 0.0f);
+            st.rF16[k].assign(1, 0);
         }
+        st.w = inW;
+        st.h = inH;
+        st.valid = false;
+    }
+
+    const size_t plane = static_cast<size_t>(inH) * static_cast<size_t>(inW);
+    const int64_t srcShape[4] = {1, 3, inH, inW};
+    std::vector<float> srcF32;
+    std::vector<uint16_t> srcF16;
+    OrtValue* inVals[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    auto releaseInputs = [&]() {
+        for (auto* v : inVals) if (v) api_.ReleaseValue(v);
+    };
+
+    if (isF16) {
+        srcF16.resize(3 * plane);
+        cv::parallel_for_(cv::Range(0, inH), [&](const cv::Range& range) {
+            for (int y = range.start; y < range.end; ++y) {
+                const cv::Vec3f* row = prepared.ptr<cv::Vec3f>(y);
+                const size_t off = static_cast<size_t>(y) * inW;
+                uint16_t* p0 = srcF16.data() + 0 * plane + off;
+                uint16_t* p1 = srcF16.data() + 1 * plane + off;
+                uint16_t* p2 = srcF16.data() + 2 * plane + off;
+                for (int x = 0; x < inW; ++x) {
+                    p0[x] = floatToHalf(std::max(0.0f, std::min(1.0f, row[x][0])));
+                    p1[x] = floatToHalf(std::max(0.0f, std::min(1.0f, row[x][1])));
+                    p2[x] = floatToHalf(std::max(0.0f, std::min(1.0f, row[x][2])));
+                }
+            }
+        });
+        if (!checkOrt(api_, api_.CreateTensorWithDataAsOrtValue(
+                cpuMemInfo_, srcF16.data(), srcF16.size() * sizeof(uint16_t),
+                srcShape, 4, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16, &inVals[0]), outErr)) {
+            releaseInputs(); return false;
+        }
+        for (int k = 0; k < 4; ++k) {
+            if (!checkOrt(api_, api_.CreateTensorWithDataAsOrtValue(
+                    cpuMemInfo_, st.rF16[k].data(), st.rF16[k].size() * sizeof(uint16_t),
+                    st.dims[k].data(), st.dims[k].size(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16, &inVals[1 + k]), outErr)) {
+                releaseInputs(); return false;
+            }
+        }
+    } else {
+        srcF32.resize(3 * plane);
+        cv::parallel_for_(cv::Range(0, inH), [&](const cv::Range& range) {
+            for (int y = range.start; y < range.end; ++y) {
+                const cv::Vec3f* row = prepared.ptr<cv::Vec3f>(y);
+                const size_t off = static_cast<size_t>(y) * inW;
+                float* p0 = srcF32.data() + 0 * plane + off;
+                float* p1 = srcF32.data() + 1 * plane + off;
+                float* p2 = srcF32.data() + 2 * plane + off;
+                for (int x = 0; x < inW; ++x) {
+                    p0[x] = std::max(0.0f, std::min(1.0f, row[x][0]));
+                    p1[x] = std::max(0.0f, std::min(1.0f, row[x][1]));
+                    p2[x] = std::max(0.0f, std::min(1.0f, row[x][2]));
+                }
+            }
+        });
+        if (!checkOrt(api_, api_.CreateTensorWithDataAsOrtValue(
+                cpuMemInfo_, srcF32.data(), srcF32.size() * sizeof(float),
+                srcShape, 4, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &inVals[0]), outErr)) {
+            releaseInputs(); return false;
+        }
+        for (int k = 0; k < 4; ++k) {
+            if (!checkOrt(api_, api_.CreateTensorWithDataAsOrtValue(
+                    cpuMemInfo_, st.rF32[k].data(), st.rF32[k].size() * sizeof(float),
+                    st.dims[k].data(), st.dims[k].size(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &inVals[1 + k]), outErr)) {
+                releaseInputs(); return false;
+            }
+        }
+    }
+
+    float dsRatio = 0.5f;
+    const int64_t dsShape[1] = {1};
+    if (!checkOrt(api_, api_.CreateTensorWithDataAsOrtValue(
+            cpuMemInfo_, &dsRatio, sizeof(float), dsShape, 1, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &inVals[5]), outErr)) {
+        releaseInputs(); return false;
+    }
+
+    const char* inNames[6] = {"src", "r1i", "r2i", "r3i", "r4i", "downsample_ratio"};
+    const char* outNames[5] = {"pha", "r1o", "r2o", "r3o", "r4o"};
+    OrtValue* outVals[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
+
+    bool runOk = checkOrt(api_, api_.Run(s.session, nullptr, inNames, inVals, 6, outNames, 5, outVals), outErr);
+    releaseInputs();
+    if (!runOk) {
+        for (auto* v : outVals) if (v) api_.ReleaseValue(v);
+        return false;
+    }
+
+    bool ok = false;
+    {
+        OrtTensorTypeAndShapeInfo* info = nullptr;
+        if (outVals[0] && checkOrt(api_, api_.GetTensorTypeAndShape(outVals[0], &info), outErr) && info) {
+            ONNXTensorElementDataType et = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+            size_t nd = 0;
+            std::vector<int64_t> dims;
+            if (checkOrt(api_, api_.GetTensorElementType(info, &et), outErr) &&
+                checkOrt(api_, api_.GetDimensionsCount(info, &nd), outErr) && nd >= 2 && nd <= 6) {
+                dims.resize(nd, 1);
+                checkOrt(api_, api_.GetDimensions(info, dims.data(), nd), outErr);
+            }
+            api_.ReleaseTensorTypeAndShapeInfo(info);
+            if (dims.size() >= 2) {
+                int H = static_cast<int>(dims[dims.size() - 2]);
+                int W = static_cast<int>(dims[dims.size() - 1]);
+                size_t N = static_cast<size_t>(H) * W;
+                void* raw = nullptr;
+                if (H > 0 && W > 0 && checkOrt(api_, api_.GetTensorMutableData(outVals[0], &raw), outErr) && raw) {
+                    outMatte32f.create(H, W, CV_32FC1);
+                    float* dst = outMatte32f.ptr<float>(0);
+                    if (et == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16) {
+                        const uint16_t* s16 = static_cast<const uint16_t*>(raw);
+                        for (size_t i = 0; i < N; ++i) dst[i] = std::max(0.0f, std::min(1.0f, halfToFloat(s16[i])));
+                    } else {
+                        const float* s32 = static_cast<const float*>(raw);
+                        for (size_t i = 0; i < N; ++i) dst[i] = std::max(0.0f, std::min(1.0f, s32[i]));
+                    }
+                    ok = true;
+                }
+            }
+        }
+    }
+
+    if (ok) {
+        bool recOk = true;
+        for (int k = 0; k < 4; ++k) {
+            OrtValue* rv = outVals[1 + k];
+            OrtTensorTypeAndShapeInfo* info = nullptr;
+            if (!rv || !checkOrt(api_, api_.GetTensorTypeAndShape(rv, &info), outErr) || !info) { recOk = false; break; }
+            ONNXTensorElementDataType et = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+            size_t nd = 0;
+            api_.GetTensorElementType(info, &et);
+            api_.GetDimensionsCount(info, &nd);
+            std::vector<int64_t> dims(nd, 1);
+            if (nd > 0) api_.GetDimensions(info, dims.data(), nd);
+            api_.ReleaseTensorTypeAndShapeInfo(info);
+            size_t total = 1;
+            for (int64_t d : dims) total *= static_cast<size_t>(std::max<int64_t>(1, d));
+            void* raw = nullptr;
+            if (!checkOrt(api_, api_.GetTensorMutableData(rv, &raw), outErr) || !raw) { recOk = false; break; }
+            st.dims[k] = dims;
+            if (isF16) {
+                st.rF16[k].resize(total);
+                if (et == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16) {
+                    std::memcpy(st.rF16[k].data(), raw, total * sizeof(uint16_t));
+                } else {
+                    const float* s32 = static_cast<const float*>(raw);
+                    for (size_t i = 0; i < total; ++i) st.rF16[k][i] = floatToHalf(s32[i]);
+                }
+            } else {
+                st.rF32[k].resize(total);
+                if (et == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16) {
+                    const uint16_t* s16 = static_cast<const uint16_t*>(raw);
+                    for (size_t i = 0; i < total; ++i) st.rF32[k][i] = halfToFloat(s16[i]);
+                } else {
+                    std::memcpy(st.rF32[k].data(), raw, total * sizeof(float));
+                }
+            }
+        }
+        st.valid = recOk;
+        st.lastFrameIdx = cfg.frameIndex;
+        st.prevTinyLuma = tinyLuma;
+    }
+
+    for (auto* v : outVals) if (v) api_.ReleaseValue(v);
+    return ok;
+}
+
+bool OrtEngine::runStandardSessionLocked(LoadedSession& s, const cv::Mat& rgb32f, const ModelConfig& cfg,
+                                         cv::Mat& outMatte32f, std::string& outErr) {
+    // Dispatch directly to native recurrent RVM runner when using a Robust Video Matting model!
+    if (s.inputNames.size() >= 6 && s.inputNames[0] == "src") {
+        return runRvmSessionLocked(s, rgb32f, cfg, outMatte32f, outErr);
     }
 
     // Determine target H, W for the loaded model
     int inH = 0, inW = 0;
-    if (inputDims_.size() == 4 && inputDims_[2] > 0 && inputDims_[3] > 0) {
-        inH = static_cast<int>(inputDims_[2]);
-        inW = static_cast<int>(inputDims_[3]);
-    } else if (cfg.mode == ModelMode::Subject) {
+    if (s.inputDims.size() == 4 && s.inputDims[2] > 0 && s.inputDims[3] > 0) {
+        inH = static_cast<int>(s.inputDims[2]);
+        inW = static_cast<int>(s.inputDims[3]);
+    } else if (cfg.mode != ModelMode::Depth) {
         inH = 1024;
         inW = 1024;
     } else {
-        // Depth Anything 3: long side = depthLongSide (504 or 364), each side nearest multiple of 14
         const int longSide = std::max(224, std::min(700, cfg.depthLongSide));
         const float srcW = static_cast<float>(rgb32f.cols);
         const float srcH = static_cast<float>(rgb32f.rows);
@@ -545,20 +844,18 @@ RawInferenceResult OrtEngine::infer(const cv::Mat& rgb32f, const ModelConfig& cf
         cv::resize(rgb32f, resized, cv::Size(inW, inH), 0.0, 0.0, interp);
     }
 
-    // Pack NCHW ImageNet-normalized tensor
     const size_t planeSize = static_cast<size_t>(inH) * static_cast<size_t>(inW);
     const int64_t shape[4] = {1, 3, inH, inW};
 
     std::vector<float> bufF32;
     std::vector<uint16_t> bufF16;
     OrtValue* inTensor = nullptr;
-    std::string err;
 
     const float invStd0 = 1.0f / kImageNetStd[0];
     const float invStd1 = 1.0f / kImageNetStd[1];
     const float invStd2 = 1.0f / kImageNetStd[2];
 
-    if (inputElemType_ == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16) {
+    if (s.inputElemType == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16) {
         bufF16.resize(3 * planeSize);
         cv::parallel_for_(cv::Range(0, inH), [&](const cv::Range& range) {
             for (int y = range.start; y < range.end; ++y) {
@@ -577,9 +874,8 @@ RawInferenceResult OrtEngine::infer(const cv::Mat& rgb32f, const ModelConfig& cf
         });
         if (!checkOrt(api_, api_.CreateTensorWithDataAsOrtValue(
                 cpuMemInfo_, bufF16.data(), bufF16.size() * sizeof(uint16_t),
-                shape, 4, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16, &inTensor), err)) {
-            res.error = "CreateTensor(f16): " + err;
-            return res;
+                shape, 4, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16, &inTensor), outErr)) {
+            return false;
         }
     } else {
         bufF32.resize(3 * planeSize);
@@ -600,13 +896,11 @@ RawInferenceResult OrtEngine::infer(const cv::Mat& rgb32f, const ModelConfig& cf
         });
         if (!checkOrt(api_, api_.CreateTensorWithDataAsOrtValue(
                 cpuMemInfo_, bufF32.data(), bufF32.size() * sizeof(float),
-                shape, 4, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &inTensor), err)) {
-            res.error = "CreateTensor(f32): " + err;
-            return res;
+                shape, 4, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &inTensor), outErr)) {
+            return false;
         }
     }
 
-    // Select outputs to fetch
     std::vector<const char*> outNamePtrs;
     int primaryOutIdx = 0;
     int skyOutIdx = -1;
@@ -614,71 +908,42 @@ RawInferenceResult OrtEngine::infer(const cv::Mat& rgb32f, const ModelConfig& cf
     if (cfg.mode == ModelMode::Depth) {
         int depthFound = -1;
         int skyFound = -1;
-        for (size_t i = 0; i < outputNames_.size(); ++i) {
-            std::string lo = toLowerAscii(outputNames_[i]);
+        for (size_t i = 0; i < s.outputNames.size(); ++i) {
+            std::string lo = toLowerAscii(s.outputNames[i]);
             if (lo == "depth" || (depthFound < 0 && lo.find("depth") != std::string::npos)) depthFound = static_cast<int>(i);
             if (lo == "sky" || (skyFound < 0 && lo.find("sky") != std::string::npos)) skyFound = static_cast<int>(i);
         }
         if (depthFound < 0) depthFound = 0;
-        outNamePtrs.push_back(outputNames_[depthFound].c_str());
+        outNamePtrs.push_back(s.outputNames[depthFound].c_str());
         primaryOutIdx = 0;
         if (skyFound >= 0 && skyFound != depthFound) {
-            outNamePtrs.push_back(outputNames_[skyFound].c_str());
+            outNamePtrs.push_back(s.outputNames[skyFound].c_str());
             skyOutIdx = 1;
         }
     } else {
         int subFound = -1;
-        for (size_t i = 0; i < outputNames_.size(); ++i) {
-            std::string lo = toLowerAscii(outputNames_[i]);
+        for (size_t i = 0; i < s.outputNames.size(); ++i) {
+            std::string lo = toLowerAscii(s.outputNames[i]);
             if (lo == "output_image" || lo == "output" || lo == "mask" || lo == "matte") {
                 subFound = static_cast<int>(i);
                 break;
             }
         }
-        if (subFound < 0) subFound = static_cast<int>(outputNames_.size()) - 1;
-        outNamePtrs.push_back(outputNames_[subFound].c_str());
+        if (subFound < 0) subFound = static_cast<int>(s.outputNames.size()) - 1;
+        outNamePtrs.push_back(s.outputNames[subFound].c_str());
         primaryOutIdx = 0;
     }
 
-    const char* inNamePtr = inputName_.c_str();
+    const char* inNamePtr = s.inputName.c_str();
     std::vector<OrtValue*> outputs(outNamePtrs.size(), nullptr);
 
-    bool runOk = checkOrt(api_, api_.Run(session_, nullptr, &inNamePtr, &inTensor, 1,
-                                         outNamePtrs.data(), outNamePtrs.size(), outputs.data()), err);
+    bool runOk = checkOrt(api_, api_.Run(s.session, nullptr, &inNamePtr, &inTensor, 1,
+                                         outNamePtrs.data(), outNamePtrs.size(), outputs.data()), outErr);
     api_.ReleaseValue(inTensor);
 
     if (!runOk) {
-        for (auto* v : outputs) {
-            if (v) api_.ReleaseValue(v);
-        }
-        // If WebGPU failed at first Run(), automatically retry once on CPU!
-        if (activeProvider_.find("WebGPU") != std::string::npos && cfg.device == ComputeDevice::AutoGPU) {
-            std::string fbErr;
-            if (createSessionLocked(resolved, ComputeDevice::CpuOnly, fbErr)) {
-                loadedDevice_ = cfg.device;
-                activeProvider_ = "CPU (WebGPU run fallback)";
-                // Re-run via CPU recursively? Unlock not held; handle cleanly by returning retryable or re-running inline.
-                // Re-running inline:
-                OrtValue* inT2 = nullptr;
-                bool okT2 = (inputElemType_ == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16)
-                    ? checkOrt(api_, api_.CreateTensorWithDataAsOrtValue(
-                          cpuMemInfo_, bufF16.data(), bufF16.size() * sizeof(uint16_t),
-                          shape, 4, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16, &inT2), fbErr)
-                    : checkOrt(api_, api_.CreateTensorWithDataAsOrtValue(
-                          cpuMemInfo_, bufF32.data(), bufF32.size() * sizeof(float),
-                          shape, 4, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &inT2), fbErr);
-                if (okT2 && inT2) {
-                    std::fill(outputs.begin(), outputs.end(), nullptr);
-                    runOk = checkOrt(api_, api_.Run(session_, nullptr, &inNamePtr, &inT2, 1,
-                                                    outNamePtrs.data(), outNamePtrs.size(), outputs.data()), err);
-                    api_.ReleaseValue(inT2);
-                }
-            }
-        }
-        if (!runOk) {
-            res.error = "Run failed: " + err;
-            return res;
-        }
+        for (auto* v : outputs) if (v) api_.ReleaseValue(v);
+        return false;
     }
 
     auto extractFloatMat = [&](OrtValue* val, cv::Mat& outMat, std::string& e) -> bool {
@@ -729,27 +994,21 @@ RawInferenceResult OrtEngine::infer(const cv::Mat& rgb32f, const ModelConfig& cf
 
     cv::Mat primaryMat;
     cv::Mat skyMat;
-    bool exOk = extractFloatMat(outputs[primaryOutIdx], primaryMat, err);
+    bool exOk = extractFloatMat(outputs[primaryOutIdx], primaryMat, outErr);
     if (exOk && skyOutIdx >= 0 && outputs[skyOutIdx]) {
         std::string skyErr;
         extractFloatMat(outputs[skyOutIdx], skyMat, skyErr);
     }
-    for (auto* v : outputs) {
-        if (v) api_.ReleaseValue(v);
-    }
+    for (auto* v : outputs) if (v) api_.ReleaseValue(v);
 
-    if (!exOk) {
-        res.error = "Extract failed: " + err;
-        return res;
-    }
+    if (!exOk) return false;
 
     const int H = primaryMat.rows;
     const int W = primaryMat.cols;
     const size_t N = static_cast<size_t>(H) * static_cast<size_t>(W);
     float* p = primaryMat.ptr<float>(0);
 
-    if (cfg.mode == ModelMode::Subject) {
-        // Detect if raw logits vs [0..1] probabilities
+    if (cfg.mode != ModelMode::Depth) {
         float mn = p[0], mx = p[0];
         for (size_t i = 1; i < N; ++i) {
             if (p[i] < mn) mn = p[i];
@@ -766,69 +1025,175 @@ RawInferenceResult OrtEngine::infer(const cv::Mat& rgb32f, const ModelConfig& cf
                 p[i] = std::max(0.0f, std::min(1.0f, p[i]));
             }
         }
-        res.matte32f = primaryMat;
+        outMatte32f = primaryMat;
     } else {
-        // Depth Anything 3 log-depth normalization: near = 0.0, far = 1.0, optional sky -> 1.0
+        // Auto-detect inverse-depth (disparity) models like Depth Anything V2 / MiDaS / DPT
+        // where higher value = CLOSER, vs DA3 metric where higher = FARTHER.
         const bool hasSky = !skyMat.empty() && skyMat.rows == H && skyMat.cols == W;
         const float* skyPtr = hasSky ? skyMat.ptr<float>(0) : nullptr;
 
-        std::vector<float> groundLogs;
-        groundLogs.reserve(N);
-        std::vector<float> logDepth(N);
-        for (size_t i = 0; i < N; ++i) {
-            float ld = std::log(std::max(1e-4f, p[i]));
-            logDepth[i] = ld;
-            if (!hasSky || skyPtr[i] < 0.3f) {
-                groundLogs.push_back(ld);
+        const std::string loPath = toLowerAscii(s.modelPath);
+        const std::string loOut = (!outNamePtrs.empty() && outNamePtrs[0]) ? toLowerAscii(outNamePtrs[0]) : std::string{};
+        const bool isInverseDisparity =
+            (!hasSky) && (loPath.find("v2") != std::string::npos ||
+                          loPath.find("midas") != std::string::npos ||
+                          loPath.find("dpt") != std::string::npos ||
+                          loOut == "predicted_depth");
+
+        std::vector<float> vals(N);
+        std::vector<float> ground;
+        ground.reserve(N);
+        if (isInverseDisparity) {
+            for (size_t i = 0; i < N; ++i) {
+                float v = std::max(0.0f, p[i]);
+                vals[i] = v;
+                ground.push_back(v);
+            }
+        } else {
+            for (size_t i = 0; i < N; ++i) {
+                float ld = std::log(std::max(1e-4f, p[i]));
+                vals[i] = ld;
+                if (!hasSky || skyPtr[i] < 0.3f) {
+                    ground.push_back(ld);
+                }
             }
         }
-        if (groundLogs.size() < 16) {
-            groundLogs = logDepth;
+        if (ground.size() < 16) ground = vals;
+
+        // Robust 5th-95th percentiles + 8% pad (prevents edge limbs/objects from pumping global depth!)
+        const size_t idxLo = static_cast<size_t>(ground.size() * 0.05);
+        const size_t idxHi = std::min(ground.size() - 1, static_cast<size_t>(ground.size() * 0.95));
+        std::nth_element(ground.begin(), ground.begin() + idxLo, ground.end());
+        float rawLo = ground[idxLo];
+        std::nth_element(ground.begin(), ground.begin() + idxHi, ground.end());
+        float rawHi = ground[idxHi];
+
+        const float pad = 0.08f * std::max(1e-4f, rawHi - rawLo);
+        rawLo -= pad;
+        rawHi += pad;
+
+        const float minSpan = isInverseDisparity ? 0.10f : 0.33647224f; // ln(1.4) for metric log-depth
+        if ((rawHi - rawLo) < minSpan) {
+            float mid = 0.5f * (rawLo + rawHi);
+            rawLo = mid - 0.5f * minSpan;
+            rawHi = mid + 0.5f * minSpan;
         }
 
-        const size_t idxLo = static_cast<size_t>(groundLogs.size() * 0.01);
-        const size_t idxHi = std::min(groundLogs.size() - 1, static_cast<size_t>(groundLogs.size() * 0.99));
-        std::nth_element(groundLogs.begin(), groundLogs.begin() + idxLo, groundLogs.end());
-        float lo = groundLogs[idxLo];
-        std::nth_element(groundLogs.begin(), groundLogs.begin() + idxHi, groundLogs.end());
-        float hi = groundLogs[idxHi];
+        // Temporally lock (lo, hi) across consecutive frames of the same shot!
+        float lo = rawLo;
+        float hi = rawHi;
+        {
+            cv::Mat tinyRgb, tinyLuma(36, 64, CV_32FC1);
+            cv::resize(resized, tinyRgb, cv::Size(64, 36), 0.0, 0.0, cv::INTER_AREA);
+            for (int y = 0; y < 36; ++y) {
+                const cv::Vec3f* sr = tinyRgb.ptr<cv::Vec3f>(y);
+                float* dr = tinyLuma.ptr<float>(y);
+                for (int x = 0; x < 64; ++x) dr[x] = 0.2126f * sr[x][0] + 0.7152f * sr[x][1] + 0.0722f * sr[x][2];
+            }
 
-        // Floor span at log(1.4) so flat walls don't stretch tiny noise across [0..1]
-        constexpr float kMinSpan = 0.33647224f; // ln(1.4)
-        if ((hi - lo) < kMinSpan) {
-            float mid = 0.5f * (lo + hi);
-            lo = mid - 0.5f * kMinSpan;
-            hi = mid + 0.5f * kMinSpan;
+            const std::string rKey = s.modelPath + "|" + std::to_string(cfg.depthLongSide);
+            std::lock_guard<std::mutex> lk(depthRangeMutex_);
+            DepthRangeState& st = depthRangeStates_[rKey];
+            bool sceneCut = !st.initialized || st.prevTinyLuma.empty() ||
+                            (std::abs(cfg.frameIndex - st.lastFrameIdx) > 8);
+            if (!sceneCut) {
+                double meanDiff = cv::mean(cv::abs(tinyLuma - st.prevTinyLuma))[0];
+                if (meanDiff > 0.14) sceneCut = true;
+            }
+            if (sceneCut) {
+                st.emaLo = rawLo;
+                st.emaHi = rawHi;
+                st.initialized = true;
+            } else if (cfg.frameIndex != st.lastFrameIdx) {
+                constexpr float kAlpha = 0.08f;
+                st.emaLo = st.emaLo * (1.0f - kAlpha) + rawLo * kAlpha;
+                st.emaHi = st.emaHi * (1.0f - kAlpha) + rawHi * kAlpha;
+            }
+            st.lastFrameIdx = cfg.frameIndex;
+            st.prevTinyLuma = tinyLuma;
+            lo = st.emaLo;
+            hi = st.emaHi;
         }
+
         const float invSpan = 1.0f / std::max(1e-5f, hi - lo);
 
         cv::Mat normDepth(H, W, CV_32FC1);
         float* dst = normDepth.ptr<float>(0);
         for (size_t i = 0; i < N; ++i) {
-            float d = std::max(0.0f, std::min(1.0f, (logDepth[i] - lo) * invSpan));
+            float d = std::max(0.0f, std::min(1.0f, (vals[i] - lo) * invSpan));
+            if (isInverseDisparity) d = 1.0f - d; // near = 0, far = 1 (matches DA3!)
             if (hasSky && cfg.skyToFar) {
-                // Soft sky blend over sky score 0.2..0.4
                 float t = std::max(0.0f, std::min(1.0f, (skyPtr[i] - 0.2f) / 0.2f));
                 float skyW = t * t * (3.0f - 2.0f * t);
                 d = d + (1.0f - d) * skyW;
             }
             dst[i] = d;
         }
-        res.matte32f = normDepth;
+        outMatte32f = normDepth;
     }
 
+    return true;
+}
+
+RawInferenceResult OrtEngine::infer(const cv::Mat& rgb32f, const ModelConfig& cfg) {
+    RawInferenceResult res;
+    if (rgb32f.empty() || rgb32f.type() != CV_32FC3) {
+        res.error = "Invalid input image (expected CV_32FC3)";
+        return res;
+    }
+
+    SharedOrtLockGuard lk(sharedOrtBridge());
+
+    std::string err;
+    if (!ensureRuntimeLocked(err)) {
+        res.error = err;
+        return res;
+    }
+    const std::string resolved = resolveModelPath(cfg.mode, cfg.modelsDir, cfg.customModelFile);
+    if (resolved.empty()) {
+        res.error = "Model file not found";
+        return res;
+    }
+    res.modelName = fs::path(resolved).filename().string();
+
+    LoadedSession* sess = getOrCreateSessionLocked(resolved, cfg.device, err);
+    if (!sess) {
+        res.error = err;
+        return res;
+    }
+
+    cv::Mat matte;
+    if (!runStandardSessionLocked(*sess, rgb32f, cfg, matte, err)) {
+        // Automatic fallback to CPU if GPU Run() fails on a specific model
+        if (sess->activeProvider.find("CPU") == std::string::npos && cfg.device != ComputeDevice::CpuOnly) {
+            std::string fbErr;
+            LoadedSession* cpuSess = getOrCreateSessionLocked(resolved, ComputeDevice::CpuOnly, fbErr);
+            if (cpuSess && runStandardSessionLocked(*cpuSess, rgb32f, cfg, matte, fbErr)) {
+                sess = cpuSess;
+            } else {
+                res.error = "Run failed: " + err;
+                return res;
+            }
+        } else {
+            res.error = "Run failed: " + err;
+            return res;
+        }
+    }
+
+    res.matte32f = matte;
+    res.provider = sess->activeProvider;
     res.ok = true;
     return res;
 }
 
 std::string OrtEngine::activeModelPath() const {
     SharedOrtLockGuard lk(sharedOrtBridge());
-    return loadedModelPath_;
+    return lastModelPath_;
 }
 
 std::string OrtEngine::activeProvider() const {
     SharedOrtLockGuard lk(sharedOrtBridge());
-    return activeProvider_;
+    return lastProvider_;
 }
 
 std::string OrtEngine::runtimeVersion() const {

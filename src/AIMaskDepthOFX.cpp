@@ -1,3 +1,4 @@
+#include "AimaskGL.h"
 #include "MatteProcessor.h"
 #include "OrtEngine.h"
 
@@ -10,9 +11,11 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <memory>
@@ -31,13 +34,13 @@ using namespace aimask;
 
 constexpr const char* kPluginName       = "AI Mask & Depth";
 constexpr const char* kPluginShortName  = "AIMaskDepth";
-constexpr const char* kPluginLongName   = "AI Mask & Depth (Standalone ONNX)";
+constexpr const char* kPluginLongName   = "AI Mask & Depth (GPU + Local ONNX)";
 constexpr const char* kPluginGrouping   = "Key";
 constexpr const char* kPluginIdentifier = "com.aimaskdepth.StandaloneONNX";
-constexpr int kPluginVersionMajor       = 1;
+constexpr int kPluginVersionMajor       = 2;
 constexpr int kPluginVersionMinor       = 0;
 
-// Parameter names
+// Parameter names (existing names preserved 100% for backwards compatibility!)
 constexpr const char* kParamMode            = "aiMode";
 constexpr const char* kParamOutputMode      = "outputMode";
 constexpr const char* kParamDevice          = "computeDevice";
@@ -58,6 +61,7 @@ constexpr const char* kParamEdgeSnap        = "edgeSnap";
 constexpr const char* kParamEdgeChoke       = "edgeChoke";
 constexpr const char* kParamEdgeFeather     = "edgeFeather";
 constexpr const char* kParamTemporalSmooth  = "temporalSmooth";
+constexpr const char* kParamCinemaPlanes    = "cinemaPlanes";
 constexpr const char* kParamSkyToFar        = "skyToFar";
 constexpr const char* kParamInvertMatte     = "invertMatte";
 constexpr const char* kParamFlipInputY      = "flipInputY";
@@ -79,7 +83,7 @@ static OrtEngine& sharedEngine() {
 struct InstanceData {
     MatteCache cache{600};
     std::mutex statusMtx;
-    std::string lastStatus = "Select Models Folder or .onnx file";
+    std::string lastStatus = "Ready (GPU + Local ONNX)";
 };
 
 InstanceData* getInstanceData(OfxImageEffectHandle instance) {
@@ -152,7 +156,6 @@ std::string runLinuxPicker(bool pickDirectory, const std::string& startDir) {
             close(pipefd[0]);
             dup2(pipefd[1], STDOUT_FILENO);
             close(pipefd[1]);
-            // Redirect stderr to /dev/null
             FILE* devnull = std::fopen("/dev/null", "w");
             if (devnull) {
                 dup2(fileno(devnull), STDERR_FILENO);
@@ -179,7 +182,7 @@ std::string runLinuxPicker(bool pickDirectory, const std::string& startDir) {
         waitpid(pid, &status, 0);
         if (!WIFEXITED(status)) return {false, {}};
         int code = WEXITSTATUS(status);
-        if (code == 127) return {false, {}}; // executable not found -> try fallback tool
+        if (code == 127) return {false, {}};
 
         while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) out.pop_back();
         return {true, (code == 0) ? out : std::string{}};
@@ -211,13 +214,26 @@ std::string runLinuxPicker(bool pickDirectory, const std::string& startDir) {
 
 ModelConfig readModelConfig(OfxParamSetHandle pSet, double time) {
     ModelConfig cfg;
-    cfg.mode = (getIntParam(pSet, kParamMode, time, 0) == 1) ? ModelMode::Depth : ModelMode::Subject;
-    cfg.device = (getIntParam(pSet, kParamDevice, time, 0) == 1) ? ComputeDevice::CpuOnly : ComputeDevice::AutoGPU;
+    const int modeIdx = getIntParam(pSet, kParamMode, time, 0);
+    if (modeIdx == 1) cfg.mode = ModelMode::Depth;
+    else if (modeIdx == 2) cfg.mode = ModelMode::PeopleRvm;
+    else cfg.mode = ModelMode::Subject;
+
+    const int devIdx = getIntParam(pSet, kParamDevice, time, 0);
+    if (devIdx == 1) cfg.device = ComputeDevice::CpuOnly;
+    else if (devIdx == 2) cfg.device = ComputeDevice::WebGpuOnly;
+    else cfg.device = ComputeDevice::AutoGPU;
+
     cfg.modelsDir = getStringParam(pSet, kParamModelsDir);
     cfg.customModelFile = getStringParam(pSet, kParamCustomModel);
-    int qual = getIntParam(pSet, kParamDepthQuality, time, 1);
-    cfg.depthLongSide = (qual == 0) ? 364 : 504;
+
+    const int qual = getIntParam(pSet, kParamDepthQuality, time, 1);
+    if (qual == 0) cfg.depthLongSide = 364;
+    else if (qual == 2) cfg.depthLongSide = 644;
+    else cfg.depthLongSide = 504;
+
     cfg.skyToFar = (getIntParam(pSet, kParamSkyToFar, time, 1) != 0);
+    cfg.frameIndex = static_cast<int>(std::lround(time));
     return cfg;
 }
 
@@ -230,15 +246,19 @@ std::string buildCacheSignature(const ModelConfig& cfg, const std::string& resol
     return oss.str();
 }
 
-// Pixel depth enum helper
-enum class PixelDepth { Byte8, Short16, Float32, Unknown };
-
 PixelDepth parsePixelDepth(const char* depthStr) {
     if (!depthStr) return PixelDepth::Unknown;
     if (std::strcmp(depthStr, kOfxBitDepthFloat) == 0) return PixelDepth::Float32;
     if (std::strcmp(depthStr, kOfxBitDepthShort) == 0) return PixelDepth::Short16;
     if (std::strcmp(depthStr, kOfxBitDepthByte) == 0)  return PixelDepth::Byte8;
     return PixelDepth::Unknown;
+}
+
+const char* depthTag(PixelDepth d) {
+    if (d == PixelDepth::Float32) return "F32";
+    if (d == PixelDepth::Short16) return "U16";
+    if (d == PixelDepth::Byte8)   return "U8";
+    return "?";
 }
 
 inline const uint8_t* ofxRowPtr(const uint8_t* base, int rowIdx, int rowBytes) {
@@ -248,7 +268,7 @@ inline uint8_t* ofxRowPtr(uint8_t* base, int rowIdx, int rowBytes) {
     return base + static_cast<ptrdiff_t>(rowIdx) * static_cast<ptrdiff_t>(rowBytes);
 }
 
-// Convert OpenFX RGBA image to top-down RGB CV_32FC3 [0..1] + Luma CV_32FC1 [0..1] (multi-threaded)
+// CPU fallback: convert OpenFX RGBA image to top-down RGB CV_32FC3 [0..1] + Luma CV_32FC1 [0..1]
 void extractRgbAndLuma(const uint8_t* srcData, int srcRowBytes, PixelDepth depth,
                        int w, int h, bool flipY, cv::Mat& outRgb32f, cv::Mat& outLuma32f) {
     outRgb32f.create(h, w, CV_32FC3);
@@ -441,8 +461,8 @@ OfxStatus actionDescribe(OfxImageEffectHandle effect) {
     gPropSuite->propSetString(props, kOfxPropShortLabel, 0, kPluginShortName);
     gPropSuite->propSetString(props, kOfxPropLongLabel, 0, kPluginLongName);
     gPropSuite->propSetString(props, kOfxPropPluginDescription, 0,
-        "Standalone ONNX Runtime AI Subject Cutout (BiRefNet/RMBG/U2Net) and 3D Depth Map (Depth Anything) "
-        "plugin with guided edge refinement, temporal smoothing, and user-selectable model folder.");
+        "GPU-accelerated standalone ONNX AI People Video Matting (RVM), Subject Cutout (BiRefNet/RMBG), "
+        "and flicker-free 3D Depth Map (Depth Anything V2/DA3) with GPU Guided Filter and Cinema 3-Plane depth.");
     gPropSuite->propSetString(props, kOfxImageEffectPluginPropGrouping, 0, kPluginGrouping);
 
     gPropSuite->propSetString(props, kOfxImageEffectPropSupportedContexts, 0, kOfxImageEffectContextFilter);
@@ -512,13 +532,26 @@ OfxStatus actionDescribeInContext(OfxImageEffectHandle effect, OfxPropertySetHan
     constexpr const char* kGrpMatte = "grpMatte";
     constexpr const char* kGrpAI    = "grpAICache";
 
+    // --- 0. Live Status Telemetry (top-level, non-persistent, zero re-render trigger) ---
+    const std::string defDir = OrtEngine::defaultModelsDir();
+    gParamSuite->paramDefine(pSet, kOfxParamTypeString, kParamStatus, &p);
+    gPropSuite->propSetString(p, kOfxPropLabel, 0, "Engine Status");
+    gPropSuite->propSetString(p, kOfxParamPropDefault, 0,
+        defDir.empty() ? "Select Models folder in AI & Cache" : "Ready (GPU + Local ONNX)");
+    gPropSuite->propSetString(p, kOfxParamPropStringMode, 0, kOfxParamStringIsSingleLine);
+    gPropSuite->propSetInt(p, kOfxParamPropEnabled, 0, 0);
+    gPropSuite->propSetInt(p, kOfxParamPropPersistant, 0, 0);
+    gPropSuite->propSetInt(p, kOfxParamPropAnimates, 0, 0);
+    gPropSuite->propSetInt(p, kOfxParamPropEvaluateOnChange, 0, 0);
+
     // --- 1. Mode & Output ---
     gParamSuite->paramDefine(pSet, kOfxParamTypeChoice, kParamMode, &p);
     gPropSuite->propSetString(p, kOfxPropLabel, 0, "Mode");
     gPropSuite->propSetString(p, kOfxParamPropHint, 0,
-        "Subject Cutout auto-detects BiRefNet/RMBG/U2Net; 3D Depth Map auto-detects Depth Anything");
+        "Subject (BiRefNet/RMBG), 3D Depth (DA2 Small / DA3), or fast recurrent People (RVM Video)");
     gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 0, "Subject (BiRefNet)");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 1, "3D Depth (DA3)");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 1, "3D Depth (DA2/DA3)");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 2, "People (RVM Video)");
     gPropSuite->propSetInt(p, kOfxParamPropDefault, 0, 0);
     gPropSuite->propSetInt(p, kOfxParamPropAnimates, 0, 0);
 
@@ -534,7 +567,7 @@ OfxStatus actionDescribeInContext(OfxImageEffectHandle effect, OfxPropertySetHan
     gPropSuite->propSetInt(p, kOfxParamPropDefault, 0, 2);
     gPropSuite->propSetInt(p, kOfxParamPropAnimates, 0, 0);
 
-    // --- 2. Matte & Depth Refinement ---
+    // --- 2. Matte & Depth Refinement (all nested labels <= 11 chars for Lightworks!) ---
     defineGroup(kGrpMatte, "Matte", true, "Cutoff, gamma, edge snapping, choke, feather & temporal smoothing");
     defineDouble(kParamNearCut, "Near Cut",
                  "Matte/depth values below this become pure black (0.0)",
@@ -546,7 +579,7 @@ OfxStatus actionDescribeInContext(OfxImageEffectHandle effect, OfxPropertySetHan
                  "Adjust midtone falloff of the depth or subject matte",
                  1.0, 0.2, 4.0, 0.25, 3.0, true, kGrpMatte);
     defineDouble(kParamEdgeSnap, "Edge Snap",
-                 "Fast guided filter snapping AI matte edges cleanly to full-res video",
+                 "GPU Fast Guided Filter snapping AI matte edges cleanly to full-res video",
                  0.60, 0.0, 1.0, 0.0, 1.0, false, kGrpMatte);
     defineDouble(kParamEdgeChoke, "Choke",
                  "Negative shrinks matte inward; positive expands matte outward (px)",
@@ -555,16 +588,17 @@ OfxStatus actionDescribeInContext(OfxImageEffectHandle effect, OfxPropertySetHan
                  "Soft Gaussian feather applied to matte edges (px)",
                  0.0, 0.0, 40.0, 0.0, 20.0, true, kGrpMatte);
     defineDouble(kParamTemporalSmooth, "Temporal",
-                 "Motion-adaptive smoothing across adjacent cached frames to reduce AI shimmer",
-                 0.35, 0.0, 1.0, 0.0, 1.0, false, kGrpMatte);
+                 "Video-motion-gated EMA stabilizer (locks static areas, instant update on motion & scene cuts)",
+                 0.45, 0.0, 1.0, 0.0, 1.0, false, kGrpMatte);
+    defineBool(kParamCinemaPlanes, "Cinema 3P",
+               "In 3D Depth mode, keep foreground subject crisp while smoothing noisy background & floor", 0, kGrpMatte);
     defineBool(kParamSkyToFar, "Sky Far",
                "In Depth Anything 3 mode, blend detected sky cleanly to white (1.0)", 1, kGrpMatte);
     defineBool(kParamInvertMatte, "Invert",
                "Flip matte black/white", 0, kGrpMatte);
 
-    // --- 3. Model Location & Compute ---
-    defineGroup(kGrpAI, "AI & Cache", false, "Models folder, GPU backend, depth quality & cache");
-    const std::string defDir = OrtEngine::defaultModelsDir();
+    // --- 3. Model Location & Compute (all nested labels <= 11 chars!) ---
+    defineGroup(kGrpAI, "AI & Cache", false, "Models folder, GPU backend, AI quality & cache");
     gParamSuite->paramDefine(pSet, kOfxParamTypeString, kParamModelsDir, &p);
     gPropSuite->propSetString(p, kOfxPropLabel, 0, "Models");
     gPropSuite->propSetString(p, kOfxParamPropHint, 0,
@@ -581,7 +615,7 @@ OfxStatus actionDescribeInContext(OfxImageEffectHandle effect, OfxPropertySetHan
     gPropSuite->propSetString(p, kOfxParamPropParent, 0, kGrpAI);
 
     gParamSuite->paramDefine(pSet, kOfxParamTypeString, kParamCustomModel, &p);
-    gPropSuite->propSetString(p, kOfxPropLabel, 0, "Custom Model");
+    gPropSuite->propSetString(p, kOfxPropLabel, 0, "Custom ONNX");
     gPropSuite->propSetString(p, kOfxParamPropHint, 0,
         "Override auto-detection by pointing directly to a specific .onnx file");
     gPropSuite->propSetString(p, kOfxParamPropDefault, 0, "");
@@ -602,17 +636,19 @@ OfxStatus actionDescribeInContext(OfxImageEffectHandle effect, OfxPropertySetHan
     gPropSuite->propSetString(p, kOfxParamPropParent, 0, kGrpAI);
 
     gParamSuite->paramDefine(pSet, kOfxParamTypeChoice, kParamDevice, &p);
-    gPropSuite->propSetString(p, kOfxPropLabel, 0, "Acceleration");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 0, "Auto (WebGPU -> CPU)");
+    gPropSuite->propSetString(p, kOfxPropLabel, 0, "Backend");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 0, "Auto (GPU -> CPU)");
     gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 1, "CPU");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 2, "WebGPU -> CPU");
     gPropSuite->propSetInt(p, kOfxParamPropDefault, 0, 0);
     gPropSuite->propSetInt(p, kOfxParamPropAnimates, 0, 0);
     gPropSuite->propSetString(p, kOfxParamPropParent, 0, kGrpAI);
 
     gParamSuite->paramDefine(pSet, kOfxParamTypeChoice, kParamDepthQuality, &p);
-    gPropSuite->propSetString(p, kOfxPropLabel, 0, "Depth Quality");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 0, "Fast (364px)");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 1, "Balanced (504px)");
+    gPropSuite->propSetString(p, kOfxPropLabel, 0, "AI Quality");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 0, "Fast (364/384px)");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 1, "Balanced (504/448px)");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 2, "High (644/512px)");
     gPropSuite->propSetInt(p, kOfxParamPropDefault, 0, 1);
     gPropSuite->propSetInt(p, kOfxParamPropAnimates, 0, 0);
     gPropSuite->propSetString(p, kOfxParamPropParent, 0, kGrpAI);
@@ -631,15 +667,6 @@ OfxStatus actionDescribeInContext(OfxImageEffectHandle effect, OfxPropertySetHan
     gPropSuite->propSetString(p, kOfxParamPropHint, 0,
         "Clear cached per-frame raw AI mattes from RAM");
     gPropSuite->propSetString(p, kOfxParamPropParent, 0, kGrpAI);
-
-    gParamSuite->paramDefine(pSet, kOfxParamTypeString, kParamStatus, &p);
-    gPropSuite->propSetString(p, kOfxPropLabel, 0, "Status");
-    gPropSuite->propSetString(p, kOfxParamPropDefault, 0,
-        defDir.empty() ? "Select Models folder in AI & Cache" : "Ready (loads on first frame)");
-    gPropSuite->propSetString(p, kOfxParamPropStringMode, 0, kOfxParamStringIsSingleLine);
-    gPropSuite->propSetInt(p, kOfxParamPropEnabled, 0, 0);
-    gPropSuite->propSetInt(p, kOfxParamPropAnimates, 0, 0);
-    gPropSuite->propSetInt(p, kOfxParamPropEvaluateOnChange, 0, 0);
 
     // Hidden trigger param to force host re-render after Browse/Reload/Clear buttons
     gParamSuite->paramDefine(pSet, kOfxParamTypeInteger, kParamRefreshRev, &p);
@@ -688,6 +715,7 @@ OfxStatus actionInstanceChanged(OfxImageEffectHandle instance,
         std::string chosen = runLinuxPicker(true, curDir);
         if (!chosen.empty()) {
             setStringParam(pSet, kParamModelsDir, chosen);
+            OrtEngine::invalidateResolveCache();
             inst->cache.clear();
             ModelConfig cfg = readModelConfig(pSet, time);
             std::string status;
@@ -705,6 +733,7 @@ OfxStatus actionInstanceChanged(OfxImageEffectHandle instance,
         std::string chosen = runLinuxPicker(false, startDir);
         if (!chosen.empty()) {
             setStringParam(pSet, kParamCustomModel, chosen);
+            OrtEngine::invalidateResolveCache();
             inst->cache.clear();
             ModelConfig cfg = readModelConfig(pSet, time);
             std::string status;
@@ -717,6 +746,7 @@ OfxStatus actionInstanceChanged(OfxImageEffectHandle instance,
 
     if (std::strcmp(paramName, kParamClearCustomBtn) == 0) {
         setStringParam(pSet, kParamCustomModel, "");
+        OrtEngine::invalidateResolveCache();
         inst->cache.clear();
         ModelConfig cfg = readModelConfig(pSet, time);
         std::string status;
@@ -739,6 +769,7 @@ OfxStatus actionInstanceChanged(OfxImageEffectHandle instance,
 
     if (std::strcmp(paramName, kParamClearCacheBtn) == 0) {
         inst->cache.clear();
+        sharedEngine().resetTemporalStates();
         setStringParam(pSet, kParamStatus, "Frame cache cleared (0 frames)");
         bumpRefreshParam(pSet);
         return kOfxStatOK;
@@ -750,6 +781,7 @@ OfxStatus actionInstanceChanged(OfxImageEffectHandle instance,
         std::strcmp(paramName, kParamDevice) == 0 ||
         std::strcmp(paramName, kParamDepthQuality) == 0 ||
         std::strcmp(paramName, kParamSkyToFar) == 0) {
+        OrtEngine::invalidateResolveCache();
         inst->cache.clear();
         ModelConfig cfg = readModelConfig(pSet, time);
         std::string resolved = OrtEngine::resolveModelPath(cfg.mode, cfg.modelsDir, cfg.customModelFile);
@@ -819,8 +851,7 @@ OfxStatus actionRender(OfxImageEffectHandle instance,
     const int outputMode = std::clamp(getIntParam(pSet, kParamOutputMode, time, 2), 0, 4);
     const bool flipY = (getIntParam(pSet, kParamFlipInputY, time, 1) != 0);
 
-    // Pass-through mode OR tiny UI effect-browser preview thumbnails (e.g. Lightworks Add Effect panel <= 320x240)
-    // so opening the effect browser is instant without triggering cold GPU model loads.
+    // Zero-cost Pass-Through OR tiny UI effect-browser thumbnails (<= 320x240)
     if (outputMode == 4 || (w <= 320 && h <= 240)) {
         writeOutputFrame(static_cast<const uint8_t*>(srcDataRaw), srcRowBytes,
                          static_cast<uint8_t*>(dstDataRaw), dstRowBytes,
@@ -834,61 +865,132 @@ OfxStatus actionRender(OfxImageEffectHandle instance,
     const std::string resolved = OrtEngine::resolveModelPath(cfg.mode, cfg.modelsDir, cfg.customModelFile);
     inst->cache.setSignature(buildCacheSignature(cfg, resolved));
 
-    cv::Mat rgb32f, luma32f;
-    extractRgbAndLuma(static_cast<const uint8_t*>(srcDataRaw), srcRowBytes, depth, w, h, flipY, rgb32f, luma32f);
+    const int frameIdx = cfg.frameIndex;
+    const float tempSmooth = static_cast<float>(getDoubleParam(pSet, kParamTemporalSmooth, time, 0.45));
+    const bool cinemaPlanes = (cfg.mode == ModelMode::Depth) &&
+                              (getIntParam(pSet, kParamCinemaPlanes, time, 0) != 0);
 
-    const int frameIdx = static_cast<int>(std::lround(time));
-    cv::Mat rawMatte;
-    bool haveMatte = inst->cache.get(frameIdx, rawMatte);
+    MatteShapeParams sp;
+    sp.nearCut  = static_cast<float>(getDoubleParam(pSet, kParamNearCut, time, 0.0));
+    sp.farCut   = static_cast<float>(getDoubleParam(pSet, kParamFarCut, time, 1.0));
+    sp.gamma    = static_cast<float>(getDoubleParam(pSet, kParamMatteGamma, time, 1.0));
+    sp.edgeSnap = static_cast<float>(getDoubleParam(pSet, kParamEdgeSnap, time, 0.60));
+    sp.choke    = static_cast<float>(getDoubleParam(pSet, kParamEdgeChoke, time, 0.0));
+    sp.feather  = static_cast<float>(getDoubleParam(pSet, kParamEdgeFeather, time, 0.0));
+    sp.invert   = (getIntParam(pSet, kParamInvertMatte, time, 0) != 0);
 
-    if (!haveMatte) {
-        RawInferenceResult inf = sharedEngine().infer(rgb32f, cfg);
-        if (inf.ok && !inf.matte32f.empty()) {
-            rawMatte = inf.matte32f;
-            inst->cache.put(frameIdx, rawMatte);
-            haveMatte = true;
-            std::lock_guard<std::mutex> lk(inst->statusMtx);
-            inst->lastStatus = "Active [" + sharedEngine().activeProvider() + "] "
-                             + fs::path(sharedEngine().activeModelPath()).filename().string()
-                             + " | Cached: " + std::to_string(inst->cache.size()) + "f";
+    std::string aiErr;
+    bool fromCache = false;
+    std::string aiProvider;
+    std::string aiModel;
+
+    // Shared AI stage callback (runs on caller thread with GPU lock FREE!)
+    auto runAiStage = [&](const cv::Mat& rgbForAi, const cv::Mat& lumaForAi) -> cv::Mat {
+        const uint64_t fHash = MatteProcessor::computeFrameHash(lumaForAi);
+        cv::Mat rawMatte;
+        bool haveMatte = inst->cache.get(frameIdx, fHash, rawMatte);
+        if (haveMatte) {
+            fromCache = true;
+            aiProvider = "Cached";
+            aiModel = resolved.empty() ? "" : fs::path(resolved).filename().string();
         } else {
-            std::lock_guard<std::mutex> lk(inst->statusMtx);
-            inst->lastStatus = inf.error.empty() ? "Inference error" : inf.error;
+            RawInferenceResult inf = sharedEngine().infer(rgbForAi, cfg);
+            if (inf.ok && !inf.matte32f.empty()) {
+                rawMatte = inf.matte32f;
+                inst->cache.put(frameIdx, fHash, rawMatte);
+                haveMatte = true;
+                aiProvider = inf.provider;
+                aiModel = inf.modelName;
+            } else {
+                aiErr = inf.error.empty() ? "Inference error" : inf.error;
+                return cv::Mat();
+            }
+        }
+
+        // Video-motion-gated running EMA stabilization (zero flicker on static areas, zero ghosting!)
+        cv::Mat stabilized = inst->cache.temporalBlend(frameIdx, rawMatte, tempSmooth, lumaForAi);
+
+        // Optional Cinema 3-Plane Depth simplification (crisp foreground, calm background & floor)
+        if (cinemaPlanes) {
+            stabilized = MatteProcessor::simplifyDepthCinemaPlanes(stabilized);
+        }
+        return stabilized;
+    };
+
+    auto updateStatus = [&](const std::string& msg) {
+        if (std::getenv("AIMASK_DIAG_LOG")) {
+            if (FILE* f = std::fopen("/tmp/aimask_diag.txt", "a")) {
+                std::fprintf(f, "[AIMaskDepth] %s\n", msg.c_str());
+                std::fclose(f);
+            }
+        }
+        std::lock_guard<std::mutex> lk(inst->statusMtx);
+        if (inst->lastStatus != msg) {
+            inst->lastStatus = msg;
+            setStringParam(pSet, kParamStatus, msg);
+        }
+    };
+
+    // Fast Path: Headless Persistent EGL Hardware GPU Pipeline (unless user explicitly chose CPU backend)
+    const bool allowGpuPipeline = (cfg.device != ComputeDevice::CpuOnly) && !std::getenv("AIMASK_FORCE_CPU");
+    if (allowGpuPipeline) {
+        const int aiLong = (cfg.mode == ModelMode::Subject) ? 1024 : 640;
+        GpuTiming gt;
+        if (AimaskGL::instance().renderCpuOffload(
+                static_cast<const uint8_t*>(srcDataRaw), srcRowBytes,
+                static_cast<uint8_t*>(dstDataRaw), dstRowBytes,
+                depth, w, h, flipY, sp, outputMode, aiLong, runAiStage, &gt)) {
+            char buf[256];
+            if (!aiErr.empty()) {
+                std::snprintf(buf, sizeof(buf), "GPU(EGL) Pass-Through | %s", aiErr.c_str());
+            } else {
+                std::snprintf(buf, sizeof(buf),
+                    "GPU(EGL) %.1fms [up %.1f + AI %.1f + gpu %.1f + rd %.1f] %dx%d %s | %s",
+                    gt.totalMs, gt.upMs, gt.aiMs, gt.gpuMs, gt.rdMs,
+                    w, h, depthTag(depth),
+                    fromCache ? "Cached" : aiProvider.c_str());
+            }
+            updateStatus(buf);
+            gEffectSuite->clipReleaseImage(srcImg);
+            gEffectSuite->clipReleaseImage(dstImg);
+            return kOfxStatOK;
         }
     }
 
-    if (!haveMatte) {
-        // Safe pass-through on missing model instead of failing render
+    // Portable CPU Fallback (1:1 visual parity with GPU)
+    const auto tCpu0 = std::chrono::steady_clock::now();
+    cv::Mat rgb32f, luma32f;
+    extractRgbAndLuma(static_cast<const uint8_t*>(srcDataRaw), srcRowBytes, depth, w, h, flipY, rgb32f, luma32f);
+
+    const auto tAi0 = std::chrono::steady_clock::now();
+    cv::Mat stabilizedRaw = runAiStage(rgb32f, luma32f);
+    const auto tAi1 = std::chrono::steady_clock::now();
+
+    if (stabilizedRaw.empty()) {
         writeOutputFrame(static_cast<const uint8_t*>(srcDataRaw), srcRowBytes,
                          static_cast<uint8_t*>(dstDataRaw), dstRowBytes,
                          depth, w, h, flipY, cv::Mat(), 4);
+        updateStatus(aiErr.empty() ? "No .onnx model loaded" : aiErr);
         gEffectSuite->clipReleaseImage(srcImg);
         gEffectSuite->clipReleaseImage(dstImg);
         return kOfxStatOK;
     }
 
-    // Motion-adaptive temporal smoothing on raw cached AI mattes
-    const float tempSmooth = static_cast<float>(getDoubleParam(pSet, kParamTemporalSmooth, time, 0.35));
-    cv::Mat stabilizedRaw = inst->cache.temporalBlend(frameIdx, rawMatte, tempSmooth);
-
-    // Guided edge-aware upsampling to full video resolution
-    const float edgeSnap = static_cast<float>(getDoubleParam(pSet, kParamEdgeSnap, time, 0.60));
-    cv::Mat refined = MatteProcessor::refineWithGuide(stabilizedRaw, luma32f, edgeSnap);
-
-    // Matte shaping (Near/Far, Gamma, Choke, Feather, Invert)
-    MatteShapeParams sp;
-    sp.nearCut = static_cast<float>(getDoubleParam(pSet, kParamNearCut, time, 0.0));
-    sp.farCut  = static_cast<float>(getDoubleParam(pSet, kParamFarCut, time, 1.0));
-    sp.gamma   = static_cast<float>(getDoubleParam(pSet, kParamMatteGamma, time, 1.0));
-    sp.choke   = static_cast<float>(getDoubleParam(pSet, kParamEdgeChoke, time, 0.0));
-    sp.feather = static_cast<float>(getDoubleParam(pSet, kParamEdgeFeather, time, 0.0));
-    sp.invert  = (getIntParam(pSet, kParamInvertMatte, time, 0) != 0);
-
+    cv::Mat refined = MatteProcessor::refineWithGuide(stabilizedRaw, luma32f, sp.edgeSnap);
     cv::Mat finalMatte = MatteProcessor::shapeMatte(refined, sp);
 
     writeOutputFrame(static_cast<const uint8_t*>(srcDataRaw), srcRowBytes,
                      static_cast<uint8_t*>(dstDataRaw), dstRowBytes,
                      depth, w, h, flipY, finalMatte, outputMode);
+    const auto tCpu1 = std::chrono::steady_clock::now();
+
+    char buf[256];
+    const double totalMs = std::chrono::duration<double, std::milli>(tCpu1 - tCpu0).count();
+    const double aiMs = std::chrono::duration<double, std::milli>(tAi1 - tAi0).count();
+    std::snprintf(buf, sizeof(buf), "CPU %.1fms [AI %.1f] %dx%d %s | %s",
+                  totalMs, aiMs, w, h, depthTag(depth),
+                  fromCache ? "Cached" : aiProvider.c_str());
+    updateStatus(buf);
 
     gEffectSuite->clipReleaseImage(srcImg);
     gEffectSuite->clipReleaseImage(dstImg);

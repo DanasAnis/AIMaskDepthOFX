@@ -12,7 +12,8 @@ endif()
 
 option(BUILD_TESTS "Build standalone ONNX/OFX test executable" ON)
 
-# Only link core/imgproc OpenCV modules (never videoio/highgui, avoiding FFmpeg/Qt ABI clashes with Lightworks)
+# Only link core/imgproc OpenCV modules (never videoio/highgui, avoiding FFmpeg/Qt ABI clashes with Lightworks).
+# libEGL.so.1, libGL.so.1, and libonnxruntime.so are loaded dynamically via dlopen() -> zero extra DT_NEEDED!
 find_package(OpenCV REQUIRED COMPONENTS core imgproc)
 find_package(Threads REQUIRED)
 
@@ -21,6 +22,7 @@ set(OFX_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/openfx/include")
 add_library(AIMaskDepth MODULE
     src/OrtEngine.cpp
     src/MatteProcessor.cpp
+    src/AimaskGL.cpp
     src/AIMaskDepthOFX.cpp
 )
 
@@ -70,6 +72,7 @@ if(BUILD_TESTS)
     add_executable(test_ai_mask_depth
         src/OrtEngine.cpp
         src/MatteProcessor.cpp
+        src/AimaskGL.cpp
         tests/test_ai_mask_depth.cpp
     )
     target_include_directories(test_ai_mask_depth PRIVATE
