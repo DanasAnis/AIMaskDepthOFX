@@ -31,6 +31,7 @@ struct ModelConfig {
     std::string modelsDir;
     std::string customModelFile;
     int depthLongSide = 504; // Depth: 364/504/644; RVM: 384/448/512
+    bool preferAccurateDepth = false; // true => prefer DA3 Metric Large over DA2 Small
     bool skyToFar = true;
     int frameIndex = 0;      // Used for RVM recurrent state & temporally locked depth bounds
 };
@@ -56,7 +57,8 @@ public:
 
     // Resolve a .onnx file path given mode, folder, and optional explicit file override.
     // Uses a fast in-memory 5s TTL cache to avoid disk scans on every slider drag.
-    static std::string resolveModelPath(ModelMode mode, const std::string& modelsDir, const std::string& customFile);
+    static std::string resolveModelPath(ModelMode mode, const std::string& modelsDir, const std::string& customFile,
+                                        bool preferAccurateDepth = false);
 
     // Clear the in-memory model path scan cache (e.g., after Browse or Verify buttons).
     static void invalidateResolveCache();

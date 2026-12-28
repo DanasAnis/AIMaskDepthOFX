@@ -44,6 +44,7 @@ constexpr int kPluginVersionMinor       = 0;
 constexpr const char* kParamMode            = "aiMode";
 constexpr const char* kParamOutputMode      = "outputMode";
 constexpr const char* kParamDevice          = "computeDevice";
+constexpr const char* kParamDepthModel      = "depthModel";
 constexpr const char* kParamDepthQuality    = "depthQuality";
 constexpr const char* kParamModelsDir       = "modelsDir";
 constexpr const char* kParamBrowseDirBtn    = "browseDirBtn";
@@ -232,6 +233,7 @@ ModelConfig readModelConfig(OfxParamSetHandle pSet, double time) {
     else if (qual == 2) cfg.depthLongSide = 644;
     else cfg.depthLongSide = 504;
 
+    cfg.preferAccurateDepth = (getIntParam(pSet, kParamDepthModel, time, 0) == 1);
     cfg.skyToFar = (getIntParam(pSet, kParamSkyToFar, time, 1) != 0);
     cfg.frameIndex = static_cast<int>(std::lround(time));
     return cfg;
@@ -644,6 +646,16 @@ OfxStatus actionDescribeInContext(OfxImageEffectHandle effect, OfxPropertySetHan
     gPropSuite->propSetInt(p, kOfxParamPropAnimates, 0, 0);
     gPropSuite->propSetString(p, kOfxParamPropParent, 0, kGrpAI);
 
+    gParamSuite->paramDefine(pSet, kOfxParamTypeChoice, kParamDepthModel, &p);
+    gPropSuite->propSetString(p, kOfxPropLabel, 0, "Depth AI");
+    gPropSuite->propSetString(p, kOfxParamPropHint, 0,
+        "Fast (DA2 Small, 30+ fps) vs High Accuracy (DA3 Metric Large + Sky)");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 0, "Auto Fast (DA2 Small)");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 1, "Accurate (DA3 Large)");
+    gPropSuite->propSetInt(p, kOfxParamPropDefault, 0, 0);
+    gPropSuite->propSetInt(p, kOfxParamPropAnimates, 0, 0);
+    gPropSuite->propSetString(p, kOfxParamPropParent, 0, kGrpAI);
+
     gParamSuite->paramDefine(pSet, kOfxParamTypeChoice, kParamDepthQuality, &p);
     gPropSuite->propSetString(p, kOfxPropLabel, 0, "AI Quality");
     gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 0, "Fast (364/384px)");
@@ -779,12 +791,13 @@ OfxStatus actionInstanceChanged(OfxImageEffectHandle instance,
         std::strcmp(paramName, kParamModelsDir) == 0 ||
         std::strcmp(paramName, kParamCustomModel) == 0 ||
         std::strcmp(paramName, kParamDevice) == 0 ||
+        std::strcmp(paramName, kParamDepthModel) == 0 ||
         std::strcmp(paramName, kParamDepthQuality) == 0 ||
         std::strcmp(paramName, kParamSkyToFar) == 0) {
         OrtEngine::invalidateResolveCache();
         inst->cache.clear();
         ModelConfig cfg = readModelConfig(pSet, time);
-        std::string resolved = OrtEngine::resolveModelPath(cfg.mode, cfg.modelsDir, cfg.customModelFile);
+        std::string resolved = OrtEngine::resolveModelPath(cfg.mode, cfg.modelsDir, cfg.customModelFile, cfg.preferAccurateDepth);
         if (resolved.empty()) {
             setStringParam(pSet, kParamStatus, "No matching .onnx model found - click Browse");
         } else {
@@ -862,7 +875,7 @@ OfxStatus actionRender(OfxImageEffectHandle instance,
     }
 
     const ModelConfig cfg = readModelConfig(pSet, time);
-    const std::string resolved = OrtEngine::resolveModelPath(cfg.mode, cfg.modelsDir, cfg.customModelFile);
+    const std::string resolved = OrtEngine::resolveModelPath(cfg.mode, cfg.modelsDir, cfg.customModelFile, cfg.preferAccurateDepth);
     inst->cache.setSignature(buildCacheSignature(cfg, resolved));
 
     const int frameIdx = cfg.frameIndex;

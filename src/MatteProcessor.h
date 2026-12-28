@@ -7,6 +7,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace aimask {
 
@@ -71,10 +72,13 @@ private:
     std::list<Entry> lru_;
     std::unordered_map<int, std::list<Entry>::iterator> map_;
 
+    struct TemporalSnap {
+        int frameIdx = -1000000;
+        cv::Mat stabilized; // CV_32FC1 at raw matte resolution
+        cv::Mat tinyLuma;   // 160x90 CV_32FC1
+    };
     struct TemporalEmaState {
-        int lastFrameIdx = -1000000;
-        cv::Mat prevStabilized; // CV_32FC1 at raw matte resolution
-        cv::Mat prevTinyLuma;   // 160x90 CV_32FC1
+        std::vector<TemporalSnap> history; // up to 8 recent frames (out-of-order safe!)
     };
     std::mutex temporalMutex_;
     TemporalEmaState emaState_;

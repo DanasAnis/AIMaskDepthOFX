@@ -44,49 +44,90 @@ cv::Mat MatteProcessor::simplifyDepthCinemaPlanes(const cv::Mat& depth32f) {
     const int w = depth32f.cols;
     const int h = depth32f.rows;
 
-    // 1. Strongly smooth noisy background micro-detail while keeping foreground subject sharp
-    const double bgSig = std::max(3.5, static_cast<double>(std::max(w, h)) * 0.042);
-    cv::Mat bgSmooth;
-    cv::GaussianBlur(depth32f, bgSmooth, cv::Size(0, 0), bgSig, bgSig, cv::BORDER_REPLICATE);
+    // 1. Estimate adaptive foreground cutoff (p25 + margin) so DA2-Small & DA3-Large both keep
+    //    foreground subjects razor-sharp without background haze bleeding in!
+    std::vector<float> samp;
+    const int stepY = std::max(1, h / 32);
+    const int stepX = std::max(1, w / 32);
+    samp.reserve(1200);
+    for (int y = 0; y < h; y += stepY) {
+        const float* r = depth32f.ptr<float>(y);
+        for (int x = 0; x < w; x += stepX) samp.push_back(r[x]);
+    }
+    float fgCut = 0.48f;
+    if (samp.size() >= 16) {
+        const size_t i25 = samp.size() / 4;
+        std::nth_element(samp.begin(), samp.begin() + i25, samp.end());
+        fgCut = std::max(0.42f, std::min(0.62f, samp[i25] + 0.16f));
+    }
 
-    // 2. Mildly calm foreground micro-noise
-    const double fgSig = std::max(1.0, static_cast<double>(std::max(w, h)) * 0.006);
+    // 2. Foreground-masked normalized Gaussian for halo-free background smoothing
+    cv::Mat bgWeight(h, w, CV_32FC1);
+    cv::Mat bgWeighted(h, w, CV_32FC1);
+    const float cutLo = fgCut - 0.08f;
+    const float invCutSpan = 1.0f / 0.22f;
+    cv::parallel_for_(cv::Range(0, h), [&](const cv::Range& range) {
+        for (int y = range.start; y < range.end; ++y) {
+            const float* dRow = depth32f.ptr<float>(y);
+            float* wRow = bgWeight.ptr<float>(y);
+            float* wdRow = bgWeighted.ptr<float>(y);
+            for (int x = 0; x < w; ++x) {
+                float d = dRow[x];
+                float t = std::max(0.0f, std::min(1.0f, (d - cutLo) * invCutSpan));
+                float bw = t * t * (3.0f - 2.0f * t);
+                wRow[x] = bw;
+                wdRow[x] = d * bw;
+            }
+        }
+    });
+
+    const double bgSig = std::max(3.0, static_cast<double>(std::max(w, h)) * 0.036);
+    cv::Mat blurW, blurWD;
+    cv::GaussianBlur(bgWeight, blurW, cv::Size(0, 0), bgSig, bgSig, cv::BORDER_REPLICATE);
+    cv::GaussianBlur(bgWeighted, blurWD, cv::Size(0, 0), bgSig, bgSig, cv::BORDER_REPLICATE);
+
+    // 3. Subtle foreground micro-calm (keeps subject silhouette 100% crisp)
+    const double fgSig = std::max(0.8, static_cast<double>(std::max(w, h)) * 0.0035);
     cv::Mat fgCalm;
     cv::GaussianBlur(depth32f, fgCalm, cv::Size(0, 0), fgSig, fgSig, cv::BORDER_REPLICATE);
 
-    // 3. Horizontal floor-plane stabilizer (bottom 32% gets wider horizontal smoothing)
-    const double flSigX = std::max(4.0, static_cast<double>(w) * 0.055);
-    const double flSigY = std::max(1.5, static_cast<double>(h) * 0.015);
-    cv::Mat floorSmooth;
-    cv::GaussianBlur(depth32f, floorSmooth, cv::Size(0, 0), flSigX, flSigY, cv::BORDER_REPLICATE);
+    // 4. Foreground-masked horizontal floor-plane stabilizer
+    const double flSigX = std::max(4.0, static_cast<double>(w) * 0.050);
+    const double flSigY = std::max(1.5, static_cast<double>(h) * 0.014);
+    cv::Mat flBlurW, flBlurWD;
+    cv::GaussianBlur(bgWeight, flBlurW, cv::Size(0, 0), flSigX, flSigY, cv::BORDER_REPLICATE);
+    cv::GaussianBlur(bgWeighted, flBlurWD, cv::Size(0, 0), flSigX, flSigY, cv::BORDER_REPLICATE);
 
     cv::Mat out(h, w, CV_32FC1);
     const float invH = 1.0f / static_cast<float>(std::max(1, h - 1));
     cv::parallel_for_(cv::Range(0, h), [&](const cv::Range& range) {
         for (int y = range.start; y < range.end; ++y) {
-            const float* fgRow = fgCalm.ptr<float>(y);
-            const float* bgRow = bgSmooth.ptr<float>(y);
-            const float* flRow = floorSmooth.ptr<float>(y);
-            float* oRow        = out.ptr<float>(y);
+            const float* fgRow  = fgCalm.ptr<float>(y);
+            const float* bwRow  = bgWeight.ptr<float>(y);
+            const float* bWRow  = blurW.ptr<float>(y);
+            const float* bWDRow = blurWD.ptr<float>(y);
+            const float* fWRow  = flBlurW.ptr<float>(y);
+            const float* fWDRow = flBlurWD.ptr<float>(y);
+            float* oRow         = out.ptr<float>(y);
             const float ny = static_cast<float>(y) * invH;
             float floorT = std::max(0.0f, std::min(1.0f, (ny - 0.68f) * (1.0f / 0.28f)));
             floorT = floorT * floorT * (3.0f - 2.0f * floorT);
 
             for (int x = 0; x < w; ++x) {
                 float dFg = fgRow[x];
-                float dBg = bgRow[x];
-                float bt = std::max(0.0f, std::min(1.0f, (dFg - 0.36f) * (1.0f / 0.30f)));
-                float bgW = bt * bt * (3.0f - 2.0f * bt);
+                float bgW = bwRow[x];
+                float dBg = (bWRow[x] > 1e-3f) ? (bWDRow[x] / bWRow[x]) : dFg;
 
                 float d = dFg * (1.0f - bgW * 0.85f) + dBg * (bgW * 0.85f);
 
-                if (floorT > 0.001f && d > 0.25f) {
-                    float fw = floorT * 0.45f * std::min(1.0f, (d - 0.25f) * 3.0f);
-                    d = d * (1.0f - fw) + flRow[x] * fw;
+                if (floorT > 0.001f && bgW > 0.05f && fWRow[x] > 1e-3f) {
+                    float dFl = fWDRow[x] / fWRow[x];
+                    float fw = floorT * 0.45f * bgW;
+                    d = d * (1.0f - fw) + dFl * fw;
                 }
 
                 float s = d * d * (3.0f - 2.0f * d);
-                d = d * 0.65f + s * 0.35f;
+                d = d * 0.70f + s * 0.30f;
                 oRow[x] = (d < 0.0f) ? 0.0f : ((d > 1.0f) ? 1.0f : d);
             }
         }
@@ -327,9 +368,9 @@ cv::Mat MatteCache::temporalBlend(int frame, const cv::Mat& curMatte32f, float t
     const float t = std::max(0.0f, std::min(1.0f, temporalStrength));
     if (t <= 0.005f || curMatte32f.empty()) return curMatte32f;
 
-    // Video-motion-gated running EMA stabilizer:
-    // Gates blending by ACTUAL video luminance change |luma_t - luma_{t-1}| instead of matte flicker!
-    // Static areas stay 100% locked with zero shimmer, while moving subjects update immediately!
+    // Video-motion-gated running EMA stabilizer with 8-frame ring history:
+    // Gates blending by ACTUAL video luminance change |luma_t - luma_neighbor| instead of matte flicker,
+    // AND handles out-of-order multi-threaded host rendering (e.g. 0, 2, 1, 4, 3) without ever wiping EMA!
     if (!videoLuma32f.empty()) {
         cv::Mat curTiny;
         cv::resize(videoLuma32f, curTiny, cv::Size(160, 90), 0.0, 0.0, cv::INTER_AREA);
@@ -337,51 +378,79 @@ cv::Mat MatteCache::temporalBlend(int frame, const cv::Mat& curMatte32f, float t
         std::lock_guard<std::mutex> lk(temporalMutex_);
         TemporalEmaState& st = emaState_;
 
-        // Slider drag on same frame: return exact previously stabilized matte without double-blending!
-        if (!st.prevStabilized.empty() && st.lastFrameIdx == frame &&
-            st.prevStabilized.size() == curMatte32f.size() && !st.prevTinyLuma.empty()) {
-            double sameDiff = cv::mean(cv::abs(curTiny - st.prevTinyLuma))[0];
-            if (sameDiff < 0.005) {
-                return st.prevStabilized.clone();
+        // 1. Slider drag / re-render on exact same frame: return previously stabilized matte (zero double-blend!)
+        for (const auto& snap : st.history) {
+            if (snap.frameIdx == frame && snap.stabilized.size() == curMatte32f.size() && !snap.tinyLuma.empty()) {
+                double sameDiff = cv::mean(cv::abs(curTiny - snap.tinyLuma))[0];
+                if (sameDiff < 0.005) {
+                    return snap.stabilized.clone();
+                }
             }
         }
 
-        const bool contiguous = !st.prevStabilized.empty() &&
-                                st.prevStabilized.size() == curMatte32f.size() &&
-                                !st.prevTinyLuma.empty() &&
-                                (frame > st.lastFrameIdx) &&
-                                (frame - st.lastFrameIdx <= 6);
+        // 2. Find temporally closest same-scene neighbor within +-6 frames (prefers past frame on ties)
+        int bestIdx = -1;
+        int bestDist = 999999;
+        bool bestIsPast = false;
+        cv::Mat bestLumaDiff;
+        for (int i = 0; i < static_cast<int>(st.history.size()); ++i) {
+            const auto& snap = st.history[i];
+            if (snap.frameIdx == frame || snap.stabilized.size() != curMatte32f.size() || snap.tinyLuma.empty()) continue;
+            const int dist = std::abs(frame - snap.frameIdx);
+            if (dist < 1 || dist > 6) continue;
+            cv::Mat ld = cv::abs(curTiny - snap.tinyLuma);
+            double meanSceneDiff = cv::mean(ld)[0];
+            if (meanSceneDiff > 0.14) continue; // Hard scene cut -> ignore!
+            const bool isPast = (snap.frameIdx < frame);
+            if (dist < bestDist || (dist == bestDist && isPast && !bestIsPast)) {
+                bestDist = dist;
+                bestIsPast = isPast;
+                bestIdx = i;
+                bestLumaDiff = std::move(ld);
+            }
+        }
 
-        if (!contiguous) {
-            st.lastFrameIdx = frame;
-            st.prevStabilized = curMatte32f.clone();
-            st.prevTinyLuma = curTiny;
+        auto storeSnap = [&](const cv::Mat& stab) {
+            for (auto& snap : st.history) {
+                if (snap.frameIdx == frame) {
+                    snap.stabilized = stab.clone();
+                    snap.tinyLuma = curTiny;
+                    return;
+                }
+            }
+            if (st.history.size() >= 8) {
+                int evictIdx = 0;
+                int maxDist = -1;
+                for (int i = 0; i < static_cast<int>(st.history.size()); ++i) {
+                    int d = std::abs(frame - st.history[i].frameIdx);
+                    if (d > maxDist) { maxDist = d; evictIdx = i; }
+                }
+                st.history[evictIdx] = TemporalSnap{frame, stab.clone(), curTiny};
+            } else {
+                st.history.push_back(TemporalSnap{frame, stab.clone(), curTiny});
+            }
+        };
+
+        if (bestIdx < 0) {
+            storeSnap(curMatte32f);
             return curMatte32f;
         }
 
-        cv::Mat lumaDiffSmall = cv::abs(curTiny - st.prevTinyLuma);
-        double meanSceneDiff = cv::mean(lumaDiffSmall)[0];
-        if (meanSceneDiff > 0.14) {
-            // Hard scene cut -> reset EMA cleanly on the exact cut frame!
-            st.lastFrameIdx = frame;
-            st.prevStabilized = curMatte32f.clone();
-            st.prevTinyLuma = curTiny;
-            return curMatte32f;
-        }
-
-        cv::GaussianBlur(lumaDiffSmall, lumaDiffSmall, cv::Size(5, 5), 1.1, 1.1, cv::BORDER_REPLICATE);
+        cv::GaussianBlur(bestLumaDiff, bestLumaDiff, cv::Size(5, 5), 1.1, 1.1, cv::BORDER_REPLICATE);
         cv::Mat motionMap;
-        cv::resize(lumaDiffSmall, motionMap, curMatte32f.size(), 0.0, 0.0, cv::INTER_LINEAR);
+        cv::resize(bestLumaDiff, motionMap, curMatte32f.size(), 0.0, 0.0, cv::INTER_LINEAR);
 
+        const cv::Mat& refStab = st.history[bestIdx].stabilized;
         cv::Mat out(curMatte32f.size(), CV_32FC1);
         const int h = curMatte32f.rows;
         const int w = curMatte32f.cols;
-        const float maxKeep = std::min(0.90f, 0.20f + 0.68f * t);
+        const float distDecay = (bestDist <= 1) ? 1.0f : std::pow(0.86f, static_cast<float>(bestDist - 1));
+        const float maxKeep = std::min(0.94f, (0.30f + 0.64f * t) * distDecay);
 
         cv::parallel_for_(cv::Range(0, h), [&](const cv::Range& range) {
             for (int y = range.start; y < range.end; ++y) {
                 const float* cRow = curMatte32f.ptr<float>(y);
-                const float* pRow = st.prevStabilized.ptr<float>(y);
+                const float* pRow = refStab.ptr<float>(y);
                 const float* mRow = motionMap.ptr<float>(y);
                 float* dRow       = out.ptr<float>(y);
                 for (int x = 0; x < w; ++x) {
@@ -400,9 +469,7 @@ cv::Mat MatteCache::temporalBlend(int frame, const cv::Mat& curMatte32f, float t
             }
         });
 
-        st.lastFrameIdx = frame;
-        st.prevStabilized = out;
-        st.prevTinyLuma = curTiny;
+        storeSnap(out);
         return out;
     }
 

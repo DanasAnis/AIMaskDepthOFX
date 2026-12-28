@@ -123,8 +123,10 @@ void OrtEngine::invalidateResolveCache() {
     resolveCacheMap().clear();
 }
 
-std::string OrtEngine::resolveModelPath(ModelMode mode, const std::string& modelsDir, const std::string& customFile) {
-    const std::string cacheKey = std::to_string(static_cast<int>(mode)) + "|" + modelsDir + "|" + customFile;
+std::string OrtEngine::resolveModelPath(ModelMode mode, const std::string& modelsDir,
+                                        const std::string& customFile, bool preferAccurateDepth) {
+    const std::string cacheKey = std::to_string(static_cast<int>(mode)) + "|" +
+                                 (preferAccurateDepth ? "1" : "0") + "|" + modelsDir + "|" + customFile;
     const auto now = std::chrono::steady_clock::now();
     {
         std::lock_guard<std::mutex> lk(resolveCacheMutex());
@@ -198,7 +200,18 @@ std::string OrtEngine::resolveModelPath(ModelMode mode, const std::string& model
             if (full.find("subject") != std::string::npos || full.find("matte") != std::string::npos) return 50;
             return 0;
         }
-        // ModelMode::Depth: prefer fast Small depth models (~6-10x faster!), falling back cleanly to DA3 Large
+        // ModelMode::Depth: support Accurate (DA3 Large) or Fast (DA2 Small / DA3 Small)
+        if (preferAccurateDepth) {
+            if (full.find("da3") != std::string::npos && full.find("metric") != std::string::npos) return 125;
+            if (full.find("da3") != std::string::npos && full.find("large") != std::string::npos) return 120;
+            if (full.find("da3") != std::string::npos && full.find("small") != std::string::npos) return 110;
+            if ((full.find("depth_anything_v2") != std::string::npos || full.find("depth-anything-v2") != std::string::npos) &&
+                (full.find("small") != std::string::npos || full.find("vits") != std::string::npos)) return 100;
+            if (full.find("depth_anything") != std::string::npos || full.find("depth-anything") != std::string::npos) return 90;
+            if (full.find("da3") != std::string::npos) return 85;
+            if (full.find("depth") != std::string::npos) return 70;
+            return 0;
+        }
         if (full.find("da3") != std::string::npos && full.find("small") != std::string::npos) return 115;
         if ((full.find("depth_anything_v2") != std::string::npos || full.find("depth-anything-v2") != std::string::npos) &&
             (full.find("small") != std::string::npos || full.find("vits") != std::string::npos)) return 110;
@@ -513,7 +526,7 @@ bool OrtEngine::ensureLoaded(const ModelConfig& cfg, std::string& outStatus) {
         return false;
     }
 
-    const std::string resolved = resolveModelPath(cfg.mode, cfg.modelsDir, cfg.customModelFile);
+    const std::string resolved = resolveModelPath(cfg.mode, cfg.modelsDir, cfg.customModelFile, cfg.preferAccurateDepth);
     if (resolved.empty()) {
         if (cfg.mode == ModelMode::Depth) {
             outStatus = "No Depth .onnx found (click Browse Models...)";
@@ -632,11 +645,12 @@ bool OrtEngine::runRvmSessionLocked(LoadedSession& s, const cv::Mat& rgb32f, con
     const std::string stateKey = s.modelPath + "|" + std::to_string(inW) + "x" + std::to_string(inH);
     RvmRecurrentState& st = rvmStates_[stateKey];
     bool resetRec = !st.valid || st.w != inW || st.h != inH || st.prevTinyLuma.empty() ||
-                    (cfg.frameIndex <= st.lastFrameIdx) || (cfg.frameIndex - st.lastFrameIdx > 6);
+                    (std::abs(cfg.frameIndex - st.lastFrameIdx) > 6);
     if (!resetRec) {
         double meanDiff = cv::mean(cv::abs(tinyLuma - st.prevTinyLuma))[0];
         if (meanDiff > 0.14) resetRec = true;
     }
+    const bool advanceState = resetRec || (cfg.frameIndex >= st.lastFrameIdx);
     if (resetRec) {
         for (int k = 0; k < 4; ++k) {
             st.dims[k] = {1, 1, 1, 1};
@@ -767,7 +781,7 @@ bool OrtEngine::runRvmSessionLocked(LoadedSession& s, const cv::Mat& rgb32f, con
         }
     }
 
-    if (ok) {
+    if (ok && advanceState) {
         bool recOk = true;
         for (int k = 0; k < 4; ++k) {
             OrtValue* rv = outVals[1 + k];
@@ -1044,10 +1058,24 @@ bool OrtEngine::runStandardSessionLocked(LoadedSession& s, const cv::Mat& rgb32f
         std::vector<float> ground;
         ground.reserve(N);
         if (isInverseDisparity) {
+            // Convert inverse depth (disparity ~ 1/z) into perceptual log-disparity: log(disp + eps) ~ -log(z).
+            // Matches DA3 Metric Large's log-depth space so close foreground objects don't wash out midrange subjects!
+            std::vector<float> posDisp;
+            posDisp.reserve(N / 4 + 16);
+            for (size_t i = 0; i < N; i += 4) {
+                if (p[i] > 0.0f) posDisp.push_back(p[i]);
+            }
+            float refHi = 1.0f;
+            if (posDisp.size() >= 16) {
+                size_t i95 = std::min(posDisp.size() - 1, static_cast<size_t>(posDisp.size() * 0.95));
+                std::nth_element(posDisp.begin(), posDisp.begin() + i95, posDisp.end());
+                refHi = std::max(1e-3f, posDisp[i95]);
+            }
+            const float eps = 0.08f * refHi;
             for (size_t i = 0; i < N; ++i) {
-                float v = std::max(0.0f, p[i]);
-                vals[i] = v;
-                ground.push_back(v);
+                float ld = std::log(std::max(0.0f, p[i]) + eps);
+                vals[i] = ld;
+                ground.push_back(ld);
             }
         } else {
             for (size_t i = 0; i < N; ++i) {
@@ -1072,14 +1100,14 @@ bool OrtEngine::runStandardSessionLocked(LoadedSession& s, const cv::Mat& rgb32f
         rawLo -= pad;
         rawHi += pad;
 
-        const float minSpan = isInverseDisparity ? 0.10f : 0.33647224f; // ln(1.4) for metric log-depth
+        const float minSpan = 0.33647224f; // ln(1.4) in log space for both DA3 and DA2 log-disparity
         if ((rawHi - rawLo) < minSpan) {
             float mid = 0.5f * (rawLo + rawHi);
             rawLo = mid - 0.5f * minSpan;
             rawHi = mid + 0.5f * minSpan;
         }
 
-        // Temporally lock (lo, hi) across consecutive frames of the same shot!
+        // Temporally lock (lo, hi) across consecutive frames with deadzone & out-of-order safety!
         float lo = rawLo;
         float hi = rawHi;
         {
@@ -1104,13 +1132,21 @@ bool OrtEngine::runStandardSessionLocked(LoadedSession& s, const cv::Mat& rgb32f
                 st.emaLo = rawLo;
                 st.emaHi = rawHi;
                 st.initialized = true;
-            } else if (cfg.frameIndex != st.lastFrameIdx) {
-                constexpr float kAlpha = 0.08f;
-                st.emaLo = st.emaLo * (1.0f - kAlpha) + rawLo * kAlpha;
-                st.emaHi = st.emaHi * (1.0f - kAlpha) + rawHi * kAlpha;
+                st.lastFrameIdx = cfg.frameIndex;
+                st.prevTinyLuma = tinyLuma;
+            } else if (cfg.frameIndex > st.lastFrameIdx) {
+                const float curSpan = std::max(minSpan, st.emaHi - st.emaLo);
+                const float dz = 0.018f * curSpan;
+                constexpr float kAlpha = 0.04f;
+                if (std::abs(rawLo - st.emaLo) > dz) {
+                    st.emaLo = st.emaLo * (1.0f - kAlpha) + rawLo * kAlpha;
+                }
+                if (std::abs(rawHi - st.emaHi) > dz) {
+                    st.emaHi = st.emaHi * (1.0f - kAlpha) + rawHi * kAlpha;
+                }
+                st.lastFrameIdx = cfg.frameIndex;
+                st.prevTinyLuma = tinyLuma;
             }
-            st.lastFrameIdx = cfg.frameIndex;
-            st.prevTinyLuma = tinyLuma;
             lo = st.emaLo;
             hi = st.emaHi;
         }
@@ -1149,7 +1185,7 @@ RawInferenceResult OrtEngine::infer(const cv::Mat& rgb32f, const ModelConfig& cf
         res.error = err;
         return res;
     }
-    const std::string resolved = resolveModelPath(cfg.mode, cfg.modelsDir, cfg.customModelFile);
+    const std::string resolved = resolveModelPath(cfg.mode, cfg.modelsDir, cfg.customModelFile, cfg.preferAccurateDepth);
     if (resolved.empty()) {
         res.error = "Model file not found";
         return res;
